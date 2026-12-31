@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -1292,15 +1292,31 @@ public partial class EditorControl
     public void ColumnEditor(int mode, string text, int initial, int increment, int repeat, int numberDigits,
                              ColumnNumberFormat format, bool leadingZero, string prefix)
     {
-        // 作用域：有跨行选区就是选区行，否则整篇
-        // 宿主对话框要求先有选区，但那选区若只在一行内，WorkLineRange 仍会退化成「整篇」，见下面 col 的注释
-        var (first, last) = WorkLineRange();
-        if (last < first) return;
         if (repeat < 1) repeat = 1;
 
-        // 目标列 = 选区起点相对「首行行首」的偏移，口径是 UTF-16 码元列；
-        // 无跨行选区时 first=0，这里等于拿到光标的绝对码元位置，随后被各处 Math.Min 夹到行尾
-        int col = _scintilla.SelectionStart - LineStartPos(first);
+        // 作用域照 ND2 columnedit.cpp:172-262：矩形/多选走列替换（本工具由列模式+多光标承担）；
+        // 普通光标态则是「光标行 → 文档末行」，插入列 = 光标所在列。跨行的普通选区作为本地增强
+        // 仍按选区行处理（ND2 这个分支只认矩形选区，普通拖选会被无视）。
+        bool hasCrossLineSelection =
+            _scintilla.SelectionStart != _scintilla.SelectionEnd &&
+            _scintilla.LineFromPosition(_scintilla.SelectionStart) != _scintilla.LineFromPosition(_scintilla.SelectionEnd);
+        int first, last, col;
+        if (hasCrossLineSelection)
+        {
+            first = Math.Min(_scintilla.LineFromPosition(_scintilla.SelectionStart),
+                             _scintilla.LineFromPosition(_scintilla.SelectionEnd));
+            last = Math.Max(_scintilla.LineFromPosition(_scintilla.SelectionStart),
+                            _scintilla.LineFromPosition(_scintilla.SelectionEnd));
+            col = _scintilla.SelectionStart - LineStartPos(first);
+        }
+        else
+        {
+            // 无选区（ND2 的默认路径）：光标行到文档最后一行，插入列取光标列
+            first = _scintilla.CurrentLine;
+            last = _scintilla.Lines.Count - 1;
+            col = _scintilla.CurrentPosition - LineStartPos(first);
+        }
+        if (last < first) return;
         WithUndoGroup(() =>
         {
             // 从上往下逐行插入；插入只加长本行、不改变行数，所以行号 i 全程稳定
@@ -1316,9 +1332,19 @@ public partial class EditorControl
                     _ => text,
                 };
 
-                // 插入点夹在 [行首, 行尾位置] 之间：短行就退到该行内容末尾（行尾符之前）
-                int pos = LineStartPos(i) + Math.Min(col, LineEndPos(i) - LineStartPos(i));
-                _scintilla.InsertText(pos, insert);
+                // 短行先补空格到目标列再插（ND2 columnedit.cpp:225-233：lineEndCol < cursorCol
+                // 时 append (cursorCol-lineEndCol) 个空格 + 文本，保证各行的插入文本对齐在同一列），
+                // 长行则插在第 col 列
+                int lineLen = LineEndPos(i) - LineStartPos(i);
+                if (lineLen < col)
+                {
+                    insert = new string(' ', col - lineLen) + insert;
+                    _scintilla.InsertText(LineStartPos(i) + lineLen, insert);
+                }
+                else
+                {
+                    _scintilla.InsertText(LineStartPos(i) + col, insert);
+                }
             }
         });
     }

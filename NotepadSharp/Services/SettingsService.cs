@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
@@ -71,12 +71,34 @@ public class AppSettings
     public int DirFindMaxFileMb { get; set; } = 20;                 // 配合 SkipBigFile 的单文件大小上限（MB）
     public string DirFindSkipDirNames { get; set; } = "debug:Debug:.vs:.git:.svn";   // 冒号分隔的要跳过的目录名（含大小写两种写法）
 
-    /// <summary>查找/替换框的历史（最新在前，最多 25 条），与 ND2 查找窗的下拉一致</summary>
+    /// <summary>查找/替换框的历史（最新在前，最多 15 条；ND2 findwin.cpp:714/763 的 takeLast 上限）</summary>
     public List<string> FindHistory { get; set; } = new();      // 查找词历史
     public List<string> ReplaceHistory { get; set; } = new();   // 替换词历史
 
     /// <summary>标记色 1..5 与是否轮色（ND2 Mark tab 的颜色选择）</summary>
     public int MarkColorSlot { get; set; } = 1;      // 当前标记色槽位（1..5）
+
+    // ==================== 查找窗「设置」页（ND2 新版 FindWin 第 5 页签） ====================
+    /// <summary>最大历史记录数量（5-100，出厂 15；ND2 旧版固定 15，findwin.cpp:714）</summary>
+    public int FindMaxHistory { get; set; } = 15;
+    /// <summary>查找结果行显示模式：0=显示整行内容（不推荐，长行卡）1=显示结果前后的部分内容</summary>
+    public int ResultShowMode { get; set; } = 1;
+    /// <summary>「显示结果前后的部分内容」的字符窗口（20-500，出厂 260）</summary>
+    public int ResultPartialChars { get; set; } = 260;
+    /// <summary>查找快捷键行为（F3/F4）：false=跟随上次查找框中的查找内容（出厂）；true=跟随当前选中的文本字段</summary>
+    public bool F3F4FollowSelection { get; set; }
+    /// <summary>F3/F4 跟随选中查找时的全词匹配开关（出厂勾选）</summary>
+    public bool F3F4WholeWord { get; set; } = true;
+    /// <summary>F3/F4 跟随选中查找时的大小写敏感开关（出厂勾选）</summary>
+    public bool F3F4CaseSensitive { get; set; } = true;
+    /// <summary>其它查找选项：双击或选中内容高亮时，全词匹配</summary>
+    public bool DblClickWholeWord { get; set; }
+    /// <summary>其它查找选项：双击或选中内容高亮时，忽略大小写</summary>
+    public bool DblClickIgnoreCase { get; set; }
+    /// <summary>其它查找选项：关闭双击或选择内容时高亮功能</summary>
+    public bool DisableSelectHighlight { get; set; }
+    /// <summary>其它查找选项：自动折叠现有查找结果（出厂勾选）</summary>
+    public bool AutoFoldFindResults { get; set; } = true;
     public bool MarkColorLoop { get; set; } = true;  // 是否每标记一次自动轮换到下一色槽
 
     /// <summary>批量查找替换窗口上次的尺寸位置（ND2 用 saveGeometry 存 bfpos）</summary>
@@ -113,6 +135,36 @@ public class AppSettings
     public List<string> OpenFiles { get; set; } = new();
     /// <summary>最近目录列表（供目录相关下拉）</summary>
     public List<string> RecentDirs { get; set; } = new();
+
+    /// <summary>
+    /// 工具栏图标尺寸档位（ND2 键 iconsize：0=24、1=36、2=48，出厂默认 1）。
+    /// 本项目的工具栏图标源图是 16px PNG，按档位映射成 20/24/28 像素显示，并同步放大按钮格。
+    /// </summary>
+    public int ToolbarIconSize { get; set; } = 1;
+
+    /// <summary>
+    /// 上次关闭时的活动标签文件路径（ND2 键 lati 的等价物）。
+    /// 启动恢复会话时若该文件仍在打开列表中，就把它选为活动标签；空串表示没记录。
+    /// </summary>
+    public string ActiveFile { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 停靠布局快照（JSON）：记录各文档标签组的分组、拆分方向、浮动状态与顺序。
+    /// 空串表示没有保存过，按默认单标签组恢复。
+    /// </summary>
+    public string DockLayoutJson { get; set; } = string.Empty;
+
+    /// <summary>文件列表停靠面板宽度（DIP），0 表示未记录</summary>
+    public double FileTreeWidth { get; set; } = 250;
+
+    /// <summary>自定义「按十六进制视图打开」的后缀（逗号分隔原样存、去点后的集合由 BinaryFileTypes 维护）</summary>
+    public List<string> CustomHexExtensions { get; set; } = new();
+
+    /// <summary>查找窗口（ND2 FindWin）上次关闭时的几何 "Left,Top,Width,Height"（ND2 键 findwinsize）</summary>
+    public string FindWindowGeometry { get; set; } = string.Empty;
+
+    /// <summary>上次打开目录（ND2 LAST_OPEN_DIR：目录查找选择框与批量窗口的起始目录）</summary>
+    public string LastOpenDir { get; set; } = string.Empty;
 }
 
 /// <summary>

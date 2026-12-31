@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -23,6 +23,7 @@ using Application = System.Windows.Application;
 using Button = System.Windows.Controls.Button;
 using MenuItem = System.Windows.Controls.MenuItem;
 using ContextMenu = System.Windows.Controls.ContextMenu;
+using Image = System.Windows.Controls.Image;
 using Point = System.Windows.Point;
 using DragEventArgs = System.Windows.DragEventArgs;
 using DragDropEffects = System.Windows.DragDropEffects;
@@ -38,7 +39,7 @@ namespace NotepadSharp;
 /// 查找替换/目录查找/搜索结果等内嵌面板、状态栏，以及全部菜单命令。
 /// 行为逐条对照 ND2（Qt/C++ 参考实现 ccnotepad.cpp），代码中的 文件名:行号 注释即参考实现出处。
 /// </summary>
-public partial class MainWindow : Window
+public partial class MainWindow : Window, IFindWindowHost
 {
     /// <summary>已打开的全部文档模型，与标签页一一对应；「保存全部/关闭全部」等批量操作按此列表遍历</summary>
     private List<Document> _documents { get; } = new();
@@ -63,15 +64,23 @@ public partial class MainWindow : Window
     /// <summary>窗口真正可用（Loaded 且初始文件都打开完）之后才允许往状态栏报启动类消息，避免早于界面就绪</summary>
     private bool _readyForStatusMessages;
 
-    // 查找替换状态：面板开着时以面板为准，关掉后 F3/F4 重复这一组条件（ND2 的行为）
-    /// <summary>最近一次生效的查找条件（面板每次动作时由 CommitFindState 同步过来）</summary>
-    private SearchCondition _lastFind = SearchCondition.Empty;
-    /// <summary>最近一次生效的替换文本</summary>
-    private string _lastReplace = string.Empty;
-    /// <summary>是否循环查找（查到末尾后从头找），对应面板上的「循环查找」勾选</summary>
-    private bool _wrapAround = true;
-    /// <summary>最近一次查找的方向；F4 反向重复时会临时覆盖，不写回这里</summary>
-    private bool _backwardSearch;
+    // ---------- P4：十六进制分页 / tailf 跟随 ----------
+    /// <summary>定时自动保存开关状态（ND2 m_autoSaveAFile 的 checkable 状态，ccnotepad.cpp:3080）</summary>
+    private bool _autoSaveOn;
+    /// <summary>定时自动保存计时器（ND2 m_timerAutoSave，3 分钟一轮）</summary>
+    private System.Windows.Threading.DispatcherTimer? _autoSaveTimer;
+    /// <summary>同步状态栏行尾组合框时置真，避免程序性选择触发 OnStatusEolChanged 的换行符转换</summary>
+    private bool _syncingEolCombo;
+
+    /// <summary>十六进制文档 → 分页读取器（HexPager）；只有 IsHexView 的文档会在这里登记</summary>
+    private readonly Dictionary<Document, HexPager> _hexPagers = new();
+    /// <summary>tailf 跟随中的文档：文件路径 → 500ms 轮询定时器</summary>
+    private readonly Dictionary<string, DispatcherTimer> _tailTimers = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>tailf 轮询用的磁盘快照：路径 → (长度, 修改时间)，用来判断文件是否又长了/被重写</summary>
+    private readonly Dictionary<string, (long Length, DateTime Modified)> _tailSnapshots = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>本次启动是否跳过会话恢复（「在新窗口中打开」新建的窗口走 true，只开目标文件）</summary>
+    private bool _skipSessionRestore;
 
     // 命令
     /// <summary>新建标签页（Ctrl+N）</summary>
@@ -130,6 +139,12 @@ public partial class MainWindow : Window
     public ICommand ToggleFileTreeCommand { get; private set; } = null!;
     /// <summary>显示/隐藏 Markdown 预览面板</summary>
     public ICommand ToggleMarkdownCommand { get; private set; } = null!;
+
+    /// <summary>
+    /// Markdown 预览窗口（ND2 QPointer&lt;MarkdownView&gt; m_mdPreviewWin，ccnotepad.h:621）。
+    /// 参考实现设了 WA_DeleteOnClose：用户点窗口自己的 ✕ 即销毁、指针置空，下次点菜单再新建。
+    /// </summary>
+    private Views.MarkdownPreviewWindow? _mdPreviewWin;
     /// <summary>显示/隐藏底部书签列表面板</summary>
     public ICommand ToggleBookmarkBarCommand { get; private set; } = null!;
     /// <summary>关闭主窗口退出程序</summary>
@@ -190,10 +205,7 @@ public partial class MainWindow : Window
     public ICommand MinifyXmlCommand { get; private set; } = null!;
     /// <summary>缩进参考线开关（跳过 hex 页，同 ND2）</summary>
     public ICommand ToggleIndentGuideCommand { get; private set; } = null!;
-    /// <summary>强制切亮色主题</summary>
-    public ICommand LightThemeCommand { get; private set; } = null!;
-    /// <summary>强制切暗色主题</summary>
-    public ICommand DarkThemeCommand { get; private set; } = null!;
+    // 主题样式子菜单（ND2「Theme Style」九档）在 BuildThemeStyleMenu 里动态填充
     /// <summary>在资源管理器中打开设置文件所在目录</summary>
     public ICommand OpenSettingsFolderCommand { get; private set; } = null!;
     /// <summary>清除当前文档的查找高亮</summary>
@@ -218,17 +230,40 @@ public partial class MainWindow : Window
     public ICommand DeleteUnmarkedLinesCommand { get; private set; } = null!;
     /// <summary>反选书签：原有书签去掉、没有的补上</summary>
     public ICommand InvertMarksCommand { get; private set; } = null!;
+    /// <summary>Tailf 跟随当前文件：周期轮询磁盘变化并自动重载滚到末尾</summary>
+    public ICommand ToggleTailfCommand { get; private set; } = null!;
+
+    /// <summary>「在新窗口中打开」时只打开这个文件（非空则跳过会话恢复）</summary>
+    private readonly string? _openInNewWindowPath;
+
+    /// <summary>XAML / 正常启动走的无参构造</summary>
+    public MainWindow() : this(null) { }
 
     /// <summary>
     /// 主窗口构造：顺序固定为「读设置 → XAML 初始化 → 停靠内核 → 拖放 → 命令/动态菜单 →
     /// 回填设置 → 收集待恢复文件」。注意动态菜单必须在 InitializeComponent 之后构建（要 FindResource 拿模板）。
     /// </summary>
-    public MainWindow()
+    /// <param name="openFileOnly">非空表示这是「在新窗口中打开」的新窗口：只开这一个文件，跳过会话恢复</param>
+    public MainWindow(string? openFileOnly)
     {
+        _openInNewWindowPath = openFileOnly;
         // 先读用户设置，后面的界面构建（主题/面板可见性/最近文件）全部以它为准
         SettingsService.Load();
+        // 自定义「按十六进制打开」后缀从设置回填到 BinaryFileTypes
+        BinaryFileTypes.SetCustomExtensions(SettingsService.Current.CustomHexExtensions);
+
+        // 「在新窗口中打开」的窗口只开目标文件，不恢复上次会话、也不写回会话状态
+        _skipSessionRestore = openFileOnly != null;
 
         InitializeComponent();
+        // 状态栏行尾组合框：ND2 addItems("Windows(CR LF)","Unix(LF)","Mac(CR")，出厂 Windows
+        StatusEol.Items.Add("Windows(CR LF)");
+        StatusEol.Items.Add("Unix(LF)");
+        StatusEol.Items.Add("Mac(CR)");
+
+        // 查找结果面板回调：双击命中跳转、标题栏关闭（ND2 FindResultWin 的 lineDoubleClicked / close）
+        SearchResultsPanel.LineDoubleClicked += OnFindResultLineDoubleClicked;
+        SearchResultsPanel.CloseRequested += OnFindResultsCloseRequested;
         InitializeDocking();
         EnableFileDrop(this);
         // 命令都挂在 this 上，XAML 里 Binding XxxCommand 依赖这一步
@@ -240,13 +275,15 @@ public partial class MainWindow : Window
         BuildLanguageMenu();
         BuildMarkColorMenu();
         BuildFileTreeContextMenu();
+        BuildIconSizeMenu();
         ApplySettingsToWindow();
 
         // 命令行文件留到窗口显示后再开：OpenFile 可能弹「打开为文本或二进制」，
         // 窗口还没 Show 时既不能给它设 Owner，主窗口也要等弹窗关掉才出现。
         // 会话恢复一并放这里，等窗口显示后再补标签，且不弹任何询问框。
-        _restoreFiles.AddRange(SettingsService.Current.OpenFiles.Where(File.Exists));
-        if (string.IsNullOrEmpty(App.PendingOpenFile) && _restoreFiles.Count == 0)
+        if (!_skipSessionRestore)
+            _restoreFiles.AddRange(SettingsService.Current.OpenFiles.Where(File.Exists));
+        if (string.IsNullOrEmpty(App.PendingOpenFile) && _openInNewWindowPath == null && _restoreFiles.Count == 0)
             NewFile();
 
         // 窗口加载完成后再次应用主题，确保整个可视树刷新
@@ -256,14 +293,24 @@ public partial class MainWindow : Window
             foreach (var path in _restoreFiles)
                 OpenFile(path, reloadEncoding: null, quiet: true);
             _restoreFiles.Clear();
+            // 会话恢复完了再重建停靠分组（多标签组/浮动）与上次活动标签
+            if (!_skipSessionRestore) RestoreSessionDockLayout();
 
-            if (!string.IsNullOrEmpty(App.PendingOpenFile))
+            // 恢复上次的 Markdown 预览窗口（ND2 是按需开窗；会话恢复完、文档就位后再开）
+            if (!_skipSessionRestore && SettingsService.Current.ShowMarkdown) ToggleMarkdown();
+
+            if (_openInNewWindowPath != null)
+            {
+                OpenFile(_openInNewWindowPath);
+            }
+            else if (!string.IsNullOrEmpty(App.PendingOpenFile))
             {
                 var pending = App.PendingOpenFile;
                 App.PendingOpenFile = null;
                 OpenFile(pending);
             }
             ApplyThemeToUI();
+            ApplyToolbarIconSize();
             _readyForStatusMessages = true;
             ScheduleStartupUpdateCheck();
         };
@@ -743,8 +790,7 @@ public partial class MainWindow : Window
         MinifyXmlCommand = new RelayCommand(MinifyXml);
         ToggleIndentGuideCommand = new RelayCommand(ToggleIndentGuide);
         // 主题与设置目录
-        LightThemeCommand = new RelayCommand(() => SetTheme(ThemeService.ThemeMode.Light));
-        DarkThemeCommand = new RelayCommand(() => SetTheme(ThemeService.ThemeMode.Dark));
+        BuildThemeStyleMenu();
         OpenSettingsFolderCommand = new RelayCommand(OpenSettingsFolder);
         // 高亮清理 / 标签锁定 / 置顶 / 位置回退前进
         ClearHighlightCommand = new RelayCommand(() => GetCurrentEditor()?.ClearFindHighlight());
@@ -758,7 +804,43 @@ public partial class MainWindow : Window
         DeleteMarkedLinesCommand = new RelayCommand(DeleteMarkedLines);
         DeleteUnmarkedLinesCommand = new RelayCommand(DeleteUnmarkedLines);
         InvertMarksCommand = new RelayCommand(InvertBookmarks);
+        ToggleTailfCommand = new RelayCommand(ToggleTailf);
     }
+
+    // ==================== P5：工具窗口入口 ====================
+
+    /// <summary>「设置 → 选项…」：弹设置窗口，确定后把新设置应用到所有编辑器与界面开关。</summary>
+    private void OnOpenOptions(object sender, RoutedEventArgs e)
+    {
+        var win = new SettingsWindow { Owner = this };
+        win.ShowDialog();
+        if (!win.Accepted) return;
+        ApplySettingsToEditors();
+        StatusBarMessage("设置已保存并应用");
+    }
+
+    /// <summary>「工具 → 目录批量重命名…」：打开 ND2 ReNameWin 等价窗口。</summary>
+    private void OnBatchRename(object sender, RoutedEventArgs e)
+    {
+        string? dir = _currentDocument?.FilePath is { Length: > 0 } p ? Path.GetDirectoryName(p) : null;
+        var win = new RenameWindow(dir) { Owner = this };
+        // ND2 ReNameWin 是应用级模态（Qt::ApplicationModal + WA_DeleteOnClose，ccnotepad.cpp:8438-8442），
+        // WPF 对应 ShowDialog（禁用其余全部窗口）
+        win.ShowDialog();
+    }
+
+    /// <summary>「工具 → 目录批量转换编码…」：打开 ND2 EncodeConvert 等价窗口。</summary>
+    private void OnBatchEncodeConvert(object sender, RoutedEventArgs e)
+    {
+        string? dir = _currentDocument?.FilePath is { Length: > 0 } p ? Path.GetDirectoryName(p) : null;
+        var win = new EncodeConvertWindow(dir) { Owner = this };
+        // ND2 EncodeConvert 是应用级模态（Qt::ApplicationModal + WA_DeleteOnClose，ccnotepad.cpp:8421-8425），
+        // WPF 对应 ShowDialog（禁用其余全部窗口）
+        win.ShowDialog();
+    }
+
+    /// <summary>「编码 → 十六进制跳转到地址…」：hex 文档弹 Dec/Hex 双输入框，文本文档退回转到行。</summary>
+    private void OnHexGoto(object sender, RoutedEventArgs e) => GotoHexAddress();
 
     /// <summary>新建未命名文档：默认 UTF-8 无 BOM，名称按「新建 N」自增编号</summary>
     private void NewFile()
@@ -792,12 +874,14 @@ public partial class MainWindow : Window
         Topmost = s.AlwaysOnTop;
 
         // 主题先落到 ThemeService，再刷可视树（此刻还没有编辑器，循环体是空的）
-        ThemeService.SetTheme(s.Theme == "Dark" ? ThemeService.ThemeMode.Dark : ThemeService.ThemeMode.Light);
+        // 主题样式：新格式存枚举名（Default/LightBlue/.../Dark）；旧设置的 "Dark"/"Light" 照旧认得
+        ThemeService.SetTheme(ParseThemeStyle(s.Theme));
         ApplyThemeToUI();
 
         // 三个可停靠面板的可见性 + 菜单勾选同步
         FileTreePanel.Visibility = s.ShowFileTree ? Visibility.Visible : Visibility.Collapsed;
-        MarkdownPanel.Visibility = s.ShowMarkdown ? Visibility.Visible : Visibility.Collapsed;
+        if (s.FileTreeWidth >= 120 && s.FileTreeWidth <= 800) FileTreePanel.Width = s.FileTreeWidth;
+
         BookmarkBarPanel.Visibility = s.ShowBookmarkBar ? Visibility.Visible : Visibility.Collapsed;
         if (s.ShowFileTree) LoadFileTree();
 
@@ -840,6 +924,25 @@ public partial class MainWindow : Window
             item.Click += (_, _) => OpenFile(path);
             RecentFilesMenu.Items.Add(item);
         }
+
+        // 「清除历史」（ND2 actionClear_History → slot_clearHistoryOpenList，ccnotepad.cpp:9865）：
+        // 清空最近列表并立刻落盘
+        RecentFilesMenu.Items.Add(new Separator());
+        var clearItem = new MenuItem { Header = "清除历史" };
+        clearItem.Click += (_, _) => ClearRecentHistory();
+        RecentFilesMenu.Items.Add(clearItem);
+    }
+
+    /// <summary>清空最近文件历史并立即写盘（ND2 slot_clearHistoryOpenList：clear + 设置表置空）</summary>
+    private void ClearRecentHistory()
+    {
+        _recentFiles.Clear();
+        SettingsService.Current.RecentFiles.Clear();
+        SettingsService.Save();
+        RecentFilesList.ItemsSource = null;
+        RecentFilesList.ItemsSource = _recentFiles;
+        RefreshRecentFilesMenu();
+        StatusBarMessage("已清除最近文件历史");
     }
 
     /// <summary>
@@ -857,10 +960,19 @@ public partial class MainWindow : Window
 
         // 文件与编辑常用
         if (ctrl && !shift && e.Key == Key.N) { NewFile(); e.Handled = true; }
+        // Ctrl+Q = 退出（ND2 actionExit，ccnotepad.ui）
+        else if (ctrl && !shift && e.Key == Key.Q) { Close(); e.Handled = true; }
         else if (ctrl && !shift && e.Key == Key.O) { OpenFile(); e.Handled = true; }
         else if (ctrl && !shift && e.Key == Key.S) { SaveFile(); e.Handled = true; }
+        // Ctrl+Alt+S = 另存为（ND2 actionSave_as，ccnotepad.ui:564-572）；Ctrl+Shift+S 作本地别名
+        else if (ctrl && alt && e.Key == Key.S) { SaveAs(); e.Handled = true; }
         else if (ctrl && shift && e.Key == Key.S) { SaveAs(); e.Handled = true; }
+        // Ctrl+Shift+W = 关闭全部文件（ND2 actionClose_All，ccnotepad.ui）
+        else if (ctrl && shift && e.Key == Key.W) { CloseAllFiles(); e.Handled = true; }
+        // Alt+X = 列编辑（ND2 actionColumn_Block_Editing，ccnotepad.ui）
+        else if (!ctrl && !shift && e.Key == Key.X && Keyboard.Modifiers == ModifierKeys.Alt) { OpenColumnEditor(); e.Handled = true; }
         else if (ctrl && !shift && e.Key == Key.F) { ShowFindReplace(); e.Handled = true; }
+        else if (ctrl && !shift && e.Key == Key.H) { ShowReplace(); e.Handled = true; }
         // 查找/书签导航族（F3/F4/F2/F7/F8 不要求 Ctrl，ND2 同款）
         else if (e.Key == Key.F3 && !shift) { FindNext(); e.Handled = true; }
         else if (e.Key == Key.F3 && shift) { FindPrevious(); e.Handled = true; }
@@ -872,19 +984,20 @@ public partial class MainWindow : Window
         else if (e.Key == Key.F8 && !ctrl && !alt && !shift) { WordHighlight(); e.Handled = true; }
         else if (ctrl && !shift && e.Key == Key.G) { GoToLine(); e.Handled = true; }
         else if (ctrl && !shift && e.Key == Key.W) { CloseCurrentFile(); e.Handled = true; }
-        else if (ctrl && !shift && e.Key == Key.T) { ToggleTheme(); e.Handled = true; }
+        // Ctrl+T = 新建（ND2 actionNewFile，ccnotepad.ui:545-554）；Ctrl+N 作本地别名保留
+        else if (ctrl && !shift && e.Key == Key.T) { NewFile(); e.Handled = true; }
         // 格式化与扩展窗口族（Ctrl+Shift / Ctrl+Alt 前缀）
         else if (ctrl && shift && e.Key == Key.F) { FormatJson(); e.Handled = true; }
         else if (ctrl && shift && e.Key == Key.M) { MinifyJson(); e.Handled = true; }
-        else if (ctrl && shift && e.Key == Key.A) { ShowDirFind(); e.Handled = true; }
+        else if (ctrl && shift && e.Key == Key.D) { ShowDirFind(); e.Handled = true; }
         else if (ctrl && shift && e.Key == Key.R) { ShowCompare(); e.Handled = true; }
         else if (ctrl && alt && e.Key == Key.R) { ToggleReadOnly(); e.Handled = true; }
         else if (ctrl && alt && e.Key == Key.H) { ShowHash(); e.Handled = true; }
         else if (ctrl && alt && e.Key == Key.T) { ToggleTabLock(); e.Handled = true; }
         else if (ctrl && alt && e.Key == Key.P) { ToggleTopmost(); e.Handled = true; }
-        // Ctrl+Alt+Shift+F 必须排在 Ctrl+Alt+F 前面：否则「查找所有打开文件」永远被「文件内查找全部」截胡
+        // Ctrl+Alt+F = 在当前文件中查找全部；Ctrl+Alt+Shift+F = 查找所有打开文件（本地保留的快捷入口）
         else if (ctrl && alt && shift && e.Key == Key.F) { OnFindAllInOpenedFiles(this, new RoutedEventArgs()); e.Handled = true; }
-        else if (ctrl && alt && e.Key == Key.F) { RunFindAllShortcut(); e.Handled = true; }
+        else if (ctrl && alt && e.Key == Key.F) { OnFindAllInCurrentDoc(this, new RoutedEventArgs()); e.Handled = true; }
         else if (ctrl && alt && e.Key == Key.K) { ShowBatchFind(); e.Handled = true; }
         else if (ctrl && alt && e.Key == Key.C) { OpenColumnEditor(); e.Handled = true; }
         // 下面四条快捷键与 ND2 的 .ui 一致：Ctrl+D 复制当前行、Ctrl+Shift+↑↓ 移动选区行、Ctrl+Alt+Enter(±Shift) 插空行
@@ -893,7 +1006,6 @@ public partial class MainWindow : Window
         else if (ctrl && shift && !alt && e.Key == Key.Down) { MoveSelectedLinesDown(); e.Handled = true; }
         else if (ctrl && alt && !shift && e.Key == Key.Return) { InsertBlankLineAbove(); e.Handled = true; }
         else if (ctrl && alt && shift && e.Key == Key.Return) { InsertBlankLineBelow(); e.Handled = true; }
-        else if (ctrl && shift && e.Key == Key.D) { DeleteCurrentLine(); e.Handled = true; }
     }
 
     /// <summary>
@@ -910,10 +1022,10 @@ public partial class MainWindow : Window
             case "open": OpenFile(); break;
             case "save": SaveFile(); break;
             case "saveas": SaveAs(); break;
-            // 查找族：走 OnFindXxxRequested 以便先 CommitFindState（面板开着时以面板为准）
+            // 查找族：直接走查找窗口（ND2 FindWin）
             case "find": ShowFindReplace(); break;
-            case "findnext": OnFindNextRequested(null, EventArgs.Empty); break;
-            case "findprev": OnFindPreviousRequested(null, EventArgs.Empty); break;
+            case "findnext": FindNext(); break;
+            case "findprev": FindPrevious(); break;
             case "gotoline": GoToLine(); break;
             case "closefile": CloseCurrentFile(); break;
             // 书签族
@@ -924,8 +1036,7 @@ public partial class MainWindow : Window
             case "linecom": Comment(EditorControl.CommentAction.AddDelLineComment); break;
             case "bkcom": Comment(EditorControl.CommentAction.AddBlockComment); break;
             case "cbkcom": Comment(EditorControl.CommentAction.DelBlockComment); break;
-            // 主题与缩放
-            case "theme": ToggleTheme(); break;
+            // 缩放
             case "zoomin": ZoomIn(); break;
             case "zoomout": ZoomOut(); break;
             case "zoomreset": ZoomReset(); break;
@@ -978,8 +1089,9 @@ public partial class MainWindow : Window
 
         try
         {
-            // 整篇读进内存再解码：编码检测与 BOM 判断都需要原始字节
-            byte[] bytes = File.ReadAllBytes(filePath);
+            // 先用文件元数据拿体积：大文件/二进制要在整篇读入内存之前就决定打开方式，
+            // 否则超大的二进制文件在弹窗前就被 ReadAllBytes 撑爆（ND2 也是先看文件头再分流）
+            long fileLength = new FileInfo(filePath).Length;
 
             // 已经在标签页里且不是「换编码重载」→ 直接切过去，不重复打开
             var existing = _documents.FirstOrDefault(d => d.FilePath == filePath);
@@ -997,14 +1109,34 @@ public partial class MainWindow : Window
             // 已知二进制后缀不问直接进 hex（ND2 ccnotepad.cpp:5417 → doctypelistview.cpp:21）
             if (reloadEncoding == null && BinaryFileTypes.IsHexExtension(filePath))
             {
-                OpenHexView(filePath, bytes);
+                OpenHexView(filePath);
                 return;
             }
 
-            // 大文件阈值确认：quiet（启动恢复/换编码重载）不打扰
+            // 大文件：按 ND2 BigFileMessage 四选一（文本 / 大文本只读 / 超大文本只读 / 十六进制）；
+            // quiet（启动恢复/换编码重载）不打扰，仍按普通文本打开
             var bigFile = SettingsService.Current.BigFileThresholdMb;
-            if (!quiet && bytes.Length > bigFile * 1024L * 1024L && !AskOpenLargeFile(filePath, bytes.Length))
-                return;
+            bool isBigFile = fileLength > bigFile * 1024L * 1024L;
+            bool bigTextReadOnly = false;
+            if (!quiet && isBigFile)
+            {
+                var mode = OpenModeWindow.Ask(this, filePath, fileLength);
+                switch (mode)
+                {
+                    case BigFileOpenMode.Cancel:
+                        return;
+                    case BigFileOpenMode.Hex:
+                        OpenHexView(filePath);
+                        return;
+                    case BigFileOpenMode.BigTextReadOnly:
+                    case BigFileOpenMode.SuperBigTextReadOnly:
+                        bigTextReadOnly = true;
+                        break;
+                }
+            }
+
+            // 整篇读进内存再解码：编码检测与 BOM 判断都需要原始字节
+            byte[] bytes = File.ReadAllBytes(filePath);
 
             // 解码：指定编码优先，否则自动检测；DecodeForOpen 会顺带报告「是否乱码」
             var (detectedPage, detectedBom) = reloadEncoding ?? EncodingService.Detect(bytes);
@@ -1017,7 +1149,7 @@ public partial class MainWindow : Window
                 switch (OpenTextOrHexWindow.Ask(this, filePath))
                 {
                     case OpenTextOrHex.Hex:
-                        OpenHexView(filePath, bytes);
+                        OpenHexView(filePath);
                         return;
                     case OpenTextOrHex.Cancel:
                         return;
@@ -1035,7 +1167,8 @@ public partial class MainWindow : Window
                 DisplayName = Path.GetFileName(filePath),
                 CodePage = codePage,
                 HasBom = bom,
-                IsReadOnly = (File.GetAttributes(filePath) & FileAttributes.ReadOnly) != 0,
+                IsReadOnly = bigTextReadOnly || (File.GetAttributes(filePath) & FileAttributes.ReadOnly) != 0,
+                IsBigFile = isBigFile,
                 DiskTimestamp = File.GetLastWriteTime(filePath),
                 DiskLength = bytes.LongLength,
             };
@@ -1065,7 +1198,7 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>大文件载入确认；返回 false 表示用户放弃打开</summary>
+    /// <summary>大文件载入确认（旧版 YesNo；现已由 <see cref="OpenModeWindow"/> 四选一取代，保留此方法供兼容）</summary>
     /// <param name="filePath">待确认的文件路径（仅用于显示）</param>
     /// <param name="bytes">文件字节数，用于拼装提示文案</param>
     /// <returns>true 表示用户同意继续载入；false 表示放弃</returns>
@@ -1079,28 +1212,113 @@ public partial class MainWindow : Window
         return r == MessageBoxResult.Yes;
     }
 
-    /// <summary>以只读 hex 转储视图打开文件（Ansi 编码 + null 词法器 + 只读锁死）</summary>
+    /// <summary>
+    /// 以只读十六进制分页视图打开文件（ND2 HexFileMgr：小文件全读、大文件 4096 字节一页）：
+    /// 首屏显示从 <paramref name="startOffset"/> 开始的一页转储文本，翻页与地址跳转都只重读一页。
+    /// </summary>
     /// <param name="filePath">文件路径，作为标签标题与「重新按文本打开」的依据</param>
-    /// <param name="bytes">已读入内存的原始字节，直接喂给 hex 视图（不再二次读盘）</param>
-    private void OpenHexView(string filePath, byte[] bytes)
+    /// <param name="startOffset">起始字节偏移（默认 0，地址跳转传入页首偏移）</param>
+    private void OpenHexView(string filePath, long startOffset = 0)
     {
-        var doc = new Document
+        try
         {
-            FilePath = filePath,
-            DisplayName = Path.GetFileName(filePath) + " [hex]",
-            CodePage = EncodingService.CpAnsi,
-            IsReadOnly = true,
-            IsHexView = true,
-        };
+            var pager = new HexPager(filePath);
+            long offset = Math.Clamp(startOffset, 0, Math.Max(0, pager.FileSize - 1));
+            var doc = new Document
+            {
+                FilePath = filePath,
+                DisplayName = Path.GetFileName(filePath) + " [hex]",
+                CodePage = EncodingService.CpAnsi,
+                IsReadOnly = true,
+                IsHexView = true,
+                HexFileSize = pager.FileSize,
+                HexOffset = offset,
+            };
 
-        // 转储文本整篇渲染（ND2 的 hex 是分页的，这里刻意简化，见 GotoPrePos 的提示）
-        var tab = AddDocument(doc);
-        var editor = _itemEditors[tab];
-        editor.LoadContent(HexDump.FromBytes(bytes));
-        editor.SetLexerByName("null");
+            var tab = AddDocument(doc);
+            var editor = _itemEditors[tab];
+            _hexPagers[doc] = pager;
+            LoadHexPage(doc, editor, offset);
+            editor.SetLexerByName("null");
+            editor.ReadOnly = true;
+            UpdateStatusBar(editor);
+            AddRecentFile(filePath);
+            StatusBarMessage($"十六进制视图：共 {pager.FileSize} 字节，地址 0x{offset:X} 起（上一页/下一页按钮翻页，Ctrl+G 跳转地址）");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "十六进制打开失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    /// <summary>
+    /// 载入十六进制文档的某一页：从 <see cref="HexPager"/> 读 4096 字节并渲染成转储文本灌进编辑器。
+    /// 不改文档的只读状态，也不动分页游标以外的任何文档元数据。
+    /// </summary>
+    /// <param name="doc">十六进制文档（IsHexView=true 且已在 _hexPagers 登记）</param>
+    /// <param name="editor">该文档的编辑器控件</param>
+    /// <param name="offset">页首字节偏移；越界会被夹到合法范围</param>
+    private void LoadHexPage(Document doc, EditorControl editor, long offset)
+    {
+        if (!_hexPagers.TryGetValue(doc, out var pager)) return;
+        offset = Math.Clamp(offset, 0, Math.Max(0, pager.FileSize - 1));
+        doc.HexOffset = offset;
+
+        byte[] page = pager.ReadPage(offset);
+        editor.LoadContent(HexPager.RenderPage(page, offset, pager.FileSize));
         editor.ReadOnly = true;
         UpdateStatusBar(editor);
-        AddRecentFile(filePath);
+    }
+
+    /// <summary>
+    /// 十六进制视图翻页：<paramref name="direction"/> = -1 上一页、+1 下一页。
+    /// 到底/到顶时蜂鸣 + 状态栏提示（与文本位置回退的交互口径一致）。
+    /// </summary>
+    /// <param name="direction">翻页方向：-1 或 +1</param>
+    private void GotoHexPage(int direction)
+    {
+        var doc = _currentDocument;
+        var editor = GetCurrentEditor();
+        if (doc == null || editor == null || !doc.IsHexView) return;
+        if (!_hexPagers.TryGetValue(doc, out var pager)) return;
+
+        long next = doc.HexOffset + direction * (long)HexPager.PageBytes;
+        if (next < 0)
+        {
+            System.Media.SystemSounds.Beep.Play();
+            StatusBarMessage("已经是第一页了");
+            return;
+        }
+        if (next >= pager.FileSize)
+        {
+            System.Media.SystemSounds.Beep.Play();
+            StatusBarMessage("已经是最后一页了");
+            return;
+        }
+        LoadHexPage(doc, editor, next);
+        long pageNo = next / HexPager.PageBytes + 1;
+        long pageCount = Math.Max(1, (pager.FileSize + HexPager.PageBytes - 1) / HexPager.PageBytes);
+        StatusBarMessage($"十六进制：第 {pageNo}/{pageCount} 页，地址 0x{next:X}");
+    }
+
+    /// <summary>
+    /// 十六进制地址跳转（ND2 HexFileGoto）：弹 Dec/Hex 双输入框，确认后直接从该地址读一页显示。
+    /// 非十六进制文档时退回普通「转到行」。
+    /// </summary>
+    private void GotoHexAddress()
+    {
+        var doc = _currentDocument;
+        var editor = GetCurrentEditor();
+        if (doc == null || editor == null) return;
+        if (!doc.IsHexView || !_hexPagers.TryGetValue(doc, out var pager))
+        {
+            GoToLine();
+            return;
+        }
+        var addr = HexGotoWindow.Ask(this, pager.FileSize, doc.HexOffset);
+        if (addr == null) return;
+        LoadHexPage(doc, editor, addr.Value);
+        StatusBarMessage($"已跳转到地址 0x{addr.Value:X}（Dec {addr.Value}）");
     }
 
     /// <summary>文档进标签体系的唯一入口：建布局项 + 编辑器 + 挂事件 + 登记映射 + AttachView，返回新标签项</summary>
@@ -1234,7 +1452,16 @@ public partial class MainWindow : Window
         _documentItems.Remove(doc);
         _itemEditors.Remove(item);
         if (doc.FilePath.Length > 0) UnwatchFile(doc.FilePath);
+        CleanupDocumentResources(doc);
         SyncCurrentDocument();
+    }
+
+    /// <summary>关闭标签时一并释放该文档独占的资源：十六进制分页器与 tailf 轮询定时器。</summary>
+    /// <param name="doc">已从映射表移除的文档模型</param>
+    private void CleanupDocumentResources(Document doc)
+    {
+        if (_hexPagers.Remove(doc, out var pager)) pager.Dispose();
+        StopTailf(doc);
     }
 
     /// <summary>当前文档对应的编辑器控件；没有打开的文档时返回 null（所有命令的公共前置）</summary>
@@ -1260,6 +1487,7 @@ public partial class MainWindow : Window
         _documents.Remove(doc);
         _documentItems.Remove(doc);
         _itemEditors.Remove(item);
+        CleanupDocumentResources(doc);
         SyncCurrentDocument();
     }
 
@@ -1344,6 +1572,140 @@ public partial class MainWindow : Window
         }
     }
 
+    // ==================== P4：tailf 文件跟随 ====================
+
+    /// <summary>
+    /// 菜单「工具 → Tailf 跟随文件」开关：给当前文档开启/关闭 500ms 磁盘轮询跟随。
+    /// ND2 用 <c>DectFileChanges</c>（dectfilechanges.cpp:17-42）轮询 GetFileAttributesEx 比较大小与修改时间，
+    /// 这里等价地用 <see cref="FileInfo.Length"/> + <see cref="FileInfo.LastWriteTime"/> 做同一件事。
+    /// </summary>
+    private void ToggleTailf()
+    {
+        var doc = _currentDocument;
+        if (doc == null) return;
+        if (doc.IsHexView)
+        {
+            StatusBarMessage("十六进制视图不支持 Tailf 跟随");
+            return;
+        }
+        if (string.IsNullOrEmpty(doc.FilePath))
+        {
+            StatusBarMessage("尚未保存的文档无法 Tailf 跟随，请先保存");
+            return;
+        }
+        if (doc.IsTailFollowing)
+        {
+            StopTailf(doc);
+            StatusBarMessage($"已停止 Tailf 跟随：{doc.DisplayName}");
+        }
+        else
+        {
+            StartTailf(doc);
+        }
+    }
+
+    /// <summary>为文档开启 tailf 跟随：记录当前磁盘快照并启动 500ms 轮询定时器。</summary>
+    /// <param name="doc">已落盘的文档（有 FilePath）</param>
+    private void StartTailf(Document doc)
+    {
+        if (string.IsNullOrEmpty(doc.FilePath) || !File.Exists(doc.FilePath)) return;
+        StopTailf(doc);   // 先停掉旧的，避免同一路径挂两只定时器
+
+        try
+        {
+            var info = new FileInfo(doc.FilePath);
+            _tailSnapshots[doc.FilePath] = (info.Length, info.LastWriteTime);
+        }
+        catch
+        {
+            return;
+        }
+
+        doc.IsTailFollowing = true;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        timer.Tick += (_, _) => OnTailTick(doc);
+        _tailTimers[doc.FilePath] = timer;
+        timer.Start();
+        StatusBarMessage($"已开启 Tailf 跟随：{doc.DisplayName}");
+    }
+
+    /// <summary>停止文档的 tailf 跟随并释放定时器（关标签/手动关闭时调用）。</summary>
+    /// <param name="doc">已无路径或已关闭的文档模型都安全</param>
+    private void StopTailf(Document doc)
+    {
+        doc.IsTailFollowing = false;
+        if (!string.IsNullOrEmpty(doc.FilePath) && _tailTimers.Remove(doc.FilePath, out var timer))
+        {
+            timer.Stop();
+            _tailSnapshots.Remove(doc.FilePath);
+        }
+    }
+
+    /// <summary>
+    /// tailf 轮询回调：比较磁盘快照（长度 + 修改时间），有变化就重新读盘、替换编辑器内容并滚到末尾。
+    /// 文档已关闭（不在 _documents 里）时顺手停掉定时器。
+    /// </summary>
+    /// <param name="doc">被跟随的文档</param>
+    private void OnTailTick(Document doc)
+    {
+        if (!doc.IsTailFollowing)
+        {
+            StopTailf(doc);
+            return;
+        }
+        if (!_documents.Contains(doc))
+        {
+            StopTailf(doc);
+            return;
+        }
+        if (string.IsNullOrEmpty(doc.FilePath) || !File.Exists(doc.FilePath)) return;
+
+        try
+        {
+            var info = new FileInfo(doc.FilePath);
+            if (_tailSnapshots.TryGetValue(doc.FilePath, out var snap) &&
+                snap.Length == info.Length && snap.Modified == info.LastWriteTime)
+                return;
+            _tailSnapshots[doc.FilePath] = (info.Length, info.LastWriteTime);
+            ReloadTailContent(doc);
+        }
+        catch
+        {
+            // 文件正被写入/被删：下一轮再试
+        }
+    }
+
+    /// <summary>
+    /// tailf 跟随时的重新载入：按文档编码整篇重读，替换编辑器全文（保留撤销栈），
+    /// 光标移到末尾并滚动到可见；替换后对齐磁盘快照，避免同时触发外部变更提示。
+    /// </summary>
+    /// <param name="doc">被跟随的文档</param>
+    private void ReloadTailContent(Document doc)
+    {
+        var tab = GetTab(doc);
+        if (tab == null || !_itemEditors.TryGetValue(tab, out var editor)) return;
+
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(doc.FilePath);
+            string content = EncodingService.Decode(bytes, doc.CodePage, stripBom: true);
+            editor.ReplaceWholeText(content);
+            editor.Scintilla.SetSavePoint();
+            editor.Scintilla.GotoPosition(editor.Scintilla.TextLength);
+            editor.Scintilla.ScrollCaret();
+            doc.IsDirty = false;
+            doc.DiskTimestamp = File.GetLastWriteTime(doc.FilePath);
+            doc.DiskLength = bytes.LongLength;
+            UpdateTabHeader(doc);
+            UpdateStatusBar(editor);
+            StatusBarMessage($"Tailf：已载入 {doc.DisplayName} 的最新内容（{bytes.LongLength} 字节）");
+        }
+        catch
+        {
+            // 读到一半文件被占用/截断的情况忽略，等下一轮
+        }
+    }
+
     /// <summary>watcher 事件在非 UI 线程触发，统一转派到调度器上再处理</summary>
     /// <param name="filePath">被报告为「外部改动」的文件路径</param>
     private void BeginExternalChangeCheck(string filePath)
@@ -1371,6 +1733,8 @@ public partial class MainWindow : Window
 
         var doc = _documents.FirstOrDefault(d => d.FilePath.Equals(filePath, StringComparison.OrdinalIgnoreCase));
         if (doc == null) return;
+        // tailf 跟随即时重载，不走外部变更询问（轮询定时器自己处理）
+        if (doc.IsTailFollowing) return;
 
         try
         {
@@ -1406,7 +1770,7 @@ public partial class MainWindow : Window
         => File.GetLastWriteTime(filePath) == doc.DiskTimestamp
            && new FileInfo(filePath).Length == doc.DiskLength;
 
-    /// <summary>外部变更询问（ND2 checkRoladFile 的 Yes[Reload]/No[Drop]；Tailf 按钮随 P4 补）</summary>
+    /// <summary>外部变更询问（ND2 checkRoladFile：重新载入 / 忽略 / Tailf 跟随 三选一）</summary>
     /// <param name="doc">检测到外部改动的文档（其编辑器通过 _documentItems 反查）</param>
     private void AskReloadExternal(Document doc)
     {
@@ -1417,20 +1781,21 @@ public partial class MainWindow : Window
         try
         {
             bool dirty = doc.IsDirty;
-            var result = MessageBox.Show(this,
-                dirty
-                    ? $"\"{doc.DisplayName}\" 在磁盘上已被其他程序修改，且你当前有未保存的改动。\n\n" +
-                      "「是」= 放弃你的改动，从磁盘重新载入\n「否」= 保留当前内容，忽略这次变更"
-                    : $"\"{doc.DisplayName}\" 在磁盘上已被其他程序修改。\n\n是否重新载入最新内容？",
-                "外部变更", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            var action = ExternalChangeWindow.Ask(this, doc.DisplayName, dirty);
 
-            if (result == MessageBoxResult.Yes)
+            if (action == ExternalChangeAction.Reload)
             {
                 ReloadFromDisk(doc, editor);
             }
+            else if (action == ExternalChangeAction.Tailf)
+            {
+                // 先重载到最新磁盘内容，再开启 tailf 跟随（之后每次变化自动重载并滚到底）
+                ReloadFromDisk(doc, editor);
+                StartTailf(doc);
+            }
             else
             {
-                // 选否就丢掉这次变更（ND2 清 Modify_Outside）；快照对齐后，
+                // 选忽略就丢掉这次变更（ND2 清 Modify_Outside）；快照对齐后，
                 // 同一笔写入引发的后续事件不会再各弹一次
                 doc.DiskTimestamp = File.GetLastWriteTime(doc.FilePath);
                 doc.DiskLength = new FileInfo(doc.FilePath).Length;
@@ -1652,7 +2017,7 @@ public partial class MainWindow : Window
     private void MoveSelectedLinesUp() => FormatEditor()?.MoveSelectedLinesUp();
     /// <summary>选区的各行整体下移一行（Ctrl+Shift+↓）</summary>
     private void MoveSelectedLinesDown() => FormatEditor()?.MoveSelectedLinesDown();
-    /// <summary>删除当前行（Ctrl+Shift+D）</summary>
+    /// <summary>删除当前行</summary>
     private void DeleteCurrentLine() => FormatEditor()?.DeleteCurrentLine();
     /// <summary>删除从光标到行首的内容</summary>
     private void DeleteToLineStart() => FormatEditor()?.DeleteToLineStart();
@@ -1686,6 +2051,77 @@ public partial class MainWindow : Window
 
     /// <summary>全文转换行尾符风格，转换后立刻刷新状态栏的 EOL 显示</summary>
     /// <param name="eol">目标行尾符（CRLF / LF / CR），来自菜单项</param>
+    /// <summary>
+    /// 工具栏「定时自动保存」开关（ND2 slot_autoSaveFile，ccnotepad.cpp）：
+    /// 开=先立刻存一轮再启动 3 分钟定时器；关=停表。状态栏提示开关状态。
+    /// </summary>
+    /// <param name="sender">工具栏按钮，未使用</param>
+    /// <param name="e">RoutedEventArgs，未使用</param>
+    private void OnToggleAutoSave(object sender, RoutedEventArgs e)
+    {
+        _autoSaveOn = !_autoSaveOn;
+        // 图标透明度当「按下态」用：开着=实色，关着=半透明（ND2 用 checkable 按钮的按下态）
+        AutoSaveIcon.Opacity = _autoSaveOn ? 1.0 : 0.45;
+
+        if (_autoSaveOn)
+        {
+            _autoSaveTimer ??= new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(3) };
+            _autoSaveTimer.Tick += (_, _) => AutoSaveTick();
+            AutoSaveTick();   // ND2 开关打开时先立刻存一轮（slot_autoSaveFile 里构造后先调一次）
+            _autoSaveTimer.Start();
+            StatusBarMessage("定时自动保存已开启（3 分钟周期）");
+        }
+        else
+        {
+            _autoSaveTimer?.Stop();
+            StatusBarMessage("定时自动保存已关闭");
+        }
+    }
+
+    /// <summary>
+    /// 定时自动保存一轮（ND2 slot_timerAutoSave，ccnotepad.cpp）：遍历全部打开文档，
+    /// 跳过未修改、十六进制视图、没有路径的新文档（ND2 的三个 continue 条件），其余静默写盘。
+    /// </summary>
+    private void AutoSaveTick()
+    {
+        foreach (var doc in _documents)
+        {
+            var editor = GetEditor(doc);
+            if (editor == null) continue;
+            if (!doc.IsDirty) continue;             // 未修改不存
+            if (doc.IsHexView) continue;            // 十六进制文件不存
+            if (string.IsNullOrEmpty(doc.FilePath)) continue;   // 新建文件不存
+            try
+            {
+                WriteToDisk(doc, editor.GetContent(), doc.FilePath);
+                editor.Scintilla.SetSavePoint();
+            }
+            catch
+            {
+                // 单个文件写失败不打断整轮，下次周期重试
+            }
+        }
+    }
+
+    /// <summary>
+    /// 状态栏行尾组合框切换（ND2 on_lineEndChange，ccnotepad.cpp）：选择即把当前文档行尾转过去。
+    /// </summary>
+    /// <param name="sender">状态栏行尾组合框</param>
+    /// <param name="e">SelectionChangedEventArgs，未使用</param>
+    private void OnStatusEolChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_syncingEolCombo) return;
+        var editor = GetCurrentEditor();
+        if (editor == null) return;
+        ScintillaNET.Eol eol = StatusEol.SelectedIndex switch
+        {
+            0 => ScintillaNET.Eol.CrLf,
+            2 => ScintillaNET.Eol.Cr,
+            _ => ScintillaNET.Eol.Lf,
+        };
+        ConvertEol(eol);
+    }
+
     private void ConvertEol(ScintillaNET.Eol eol)
     {
         var editor = FormatEditor();
@@ -1694,25 +2130,41 @@ public partial class MainWindow : Window
         UpdateStatusBar(editor);
     }
 
-    /// <summary>列编辑器对话框：先决条件是有选区（插入列位置取选区左边界），确认后按参数逐行写入并落盘设置</summary>
+    /// <summary>列编辑器窗口单例（ND2 QPointer&lt;ColumnEdit&gt; m_columnEditWin，ccnotepad.h:617）；关闭即销毁</summary>
+    private Views.ColumnEditorWindow? _columnEditWindow;
+
+    /// <summary>
+    /// 打开列编辑器（ND2 slot_columnBlockEdit，ccnotepad.cpp:9062-9072）：
+    /// 非模态独立窗口（Qt::Window + WA_DeleteOnClose），开着时复用；确定时宿主现取当前编辑器应用参数。
+    /// 不强制选区：无选区时从光标行到文档末行、插入列取光标列（columnedit.cpp:172-262）；
+    /// 有跨行选区时只处理选区行（本工具的本地增强，ND2 该场景只认矩形选区）。
+    /// </summary>
     private void OpenColumnEditor()
     {
-        var editor = FormatEditor();
-        if (editor == null) return;
-        if (editor.SelectionLength == 0)
+        if (FormatEditor() == null) return;
+
+        // ND2 的复用语义：QPointer 非空就只 show 激活；WA_DeleteOnClose 使关窗后指针自动置空
+        if (_columnEditWindow != null)
         {
-            MessageBox.Show(this, "请先选中要处理的多行（插入列位置取选区左边界所在的列）。", "列编辑器",
-                MessageBoxButton.OK, MessageBoxImage.Information);
+            _columnEditWindow.Activate();
             return;
         }
 
-        var dlg = new ColumnEditorWindow { Owner = this };
-        if (dlg.ShowDialog() != true) return;
-
-        // 八项参数全部来自对话框：模式（文本/数字）、起始值、步长、重复次数、位数、数字格式、前导零、前缀
-        editor.ColumnEditor(dlg.Mode, dlg.Text, dlg.Initial, dlg.Increment, dlg.Repeat,
+        var dlg = new Views.ColumnEditorWindow { Owner = this };
+        dlg.OkClicked += () =>
+        {
+            // ND2 ColumnEdit::slot_ok 先 autoAdjustCurrentEditWin() 再取当前编辑器——
+            // 应用时才现取，保证边切标签边用窗口也不串文档
+            var ed = FormatEditor();
+            if (ed == null) return;
+            ed.ColumnEditor(dlg.Mode, dlg.Text, dlg.Initial, dlg.Increment, dlg.Repeat,
                             dlg.Digits, dlg.NumberFormat, dlg.LeadingZero, dlg.Prefix);
-        SettingsService.Save();
+            SettingsService.Save();
+        };
+        dlg.Closed += (_, _) => _columnEditWindow = null;
+        _columnEditWindow = dlg;
+        dlg.Show();
+        dlg.Activate();
     }
 
     /// <summary>列（矩形）编辑模式开关：开启后鼠标拖选即为矩形选区</summary>
@@ -1856,7 +2308,7 @@ public partial class MainWindow : Window
         moreLineMenu.Items.Add(Item("按小数降序（逗号）", () => SortLines(EditorControl.SortMode.DecimalCommaDesc)));
         moreLineMenu.Items.Add(Item("随机打乱行", () => SortLines(EditorControl.SortMode.Randomize)));
         moreLineMenu.Items.Add(Sep());
-        moreLineMenu.Items.Add(Item("删除当前行", DeleteCurrentLine, "Ctrl+Shift+D"));
+        moreLineMenu.Items.Add(Item("删除当前行", DeleteCurrentLine));
         moreLineMenu.Items.Add(Item("剪切到行尾", CutCurrentLine));
         moreLineMenu.Items.Add(Item("复制到行尾", CopyToLineEnd));
         moreLineMenu.Items.Add(Item("复制到整行", CopyCurrentLine));
@@ -1891,204 +2343,221 @@ public partial class MainWindow : Window
         FormatMenu.Items.Add(Item("按文档词表自动补全", AutoCompleteFromDocument, "Ctrl+Space"));
     }
 
-    // ==================== 查找替换 ====================
+    // ==================== 查找替换（ND2 FindWin） ====================
 
-    /// <summary>打开查找替换面板（Ctrl+F）：选区是单行短文本时预填选区，否则预填上次的查找词</summary>
-    private void ShowFindReplace()
+    /// <summary>ND2 的查找窗口是单例（QPointer&lt;QMainWindow&gt; m_pFindWin），这里同样只建一次</summary>
+    private FindWindow? _findWindow;
+
+    /// <summary>
+    /// 拿到查找窗口单例；没建过就新建，并把主窗口作为 IFindWindowHost 交进去。
+    /// 对应 ND2 的 initFindWindow（ccnotepad.cpp:7002-7160）：首次创建时挂信号槽、恢复几何。
+    /// </summary>
+    /// <returns>可直接使用的查找窗口</returns>
+    private FindWindow EnsureFindWindow()
     {
-        FindReplacePanel.Visibility = Visibility.Visible;
+        if (_findWindow != null) return _findWindow;
+        _findWindow = new FindWindow(this) { Owner = this };
+        // 恢复上次的窗口位置/大小（ND2 initFindWindow：restoreGeometry(FINDWINSIZE)，ccnotepad.cpp:7014-7019）
+        _findWindow.RestoreGeometry();
+        // 注意：参考实现的 FindWin 关窗只是隐藏、实例复用（没有 WA_DeleteOnClose），
+        // 所以这里不挂 Closed 置空——FindWindow.OnClosing 会拦下关闭改为 Hide。
+        return _findWindow;
+    }
 
+    /// <summary>
+    /// 打开查找窗口并切到指定页签（ND2 的 find(FindTabIndex) / initFindWindow）。
+    /// 对应 ccnotepad.cpp:7076-7136：有选区则把选区文本预填到当前页的查找框（≤60 字符时顺手填到替换框），
+    /// 没选区则把四个查找框都清空并把焦点交给查找框。
+    /// </summary>
+    /// <param name="tabIndex">0=查找 1=替换 2=目录查找 3=标记</param>
+    private void ShowFindWindow(int tabIndex)
+    {
+        var win = EnsureFindWindow();
         var editor = GetCurrentEditor();
-        if (editor == null) return;
+        var selected = editor?.SelectedText ?? string.Empty;
 
-        // 预填策略与 ND2 相同：带换行或超长（200+）的选区不适合当查找词，忽略
-        var sel = editor.SelectedText;
-        if (!string.IsNullOrEmpty(sel) && sel.Length < 200 && !sel.Contains('\n'))
-            FindReplacePanel.SetFindText(sel);
+        // 参考实现的顺序是「先切页签、再预填文本」（ccnotepad.cpp:7070-7132）：
+        // setCurrentTab 负责把焦点/全选落到当前页的输入框，随后 setXxxText 才写值
+        win.SetCurrentTab(tabIndex);
+
+        // 选区的预填：ND2 只在 TXT 类文档且 hasSelectedText 时预填，且受 ≤60 字符限制
+        if (selected.Length > 0)
+        {
+            if (tabIndex == 0)
+            {
+                win.SetFindText(selected);
+                if (selected.Length <= 60) win.SetReplaceFindText(selected);
+            }
+            else if (tabIndex == 1)
+            {
+                win.SetReplaceFindText(selected);
+                if (selected.Length <= 60) win.SetFindText(selected);
+            }
+            else if (tabIndex == 2)
+            {
+                win.SetDirFindText(selected);
+            }
+            else if (tabIndex == 3)
+            {
+                win.SetMarkFindText(selected);
+            }
+        }
         else
-            FindReplacePanel.SetFindText(_lastFind.Text);
+        {
+            // 没选区：清空四个查找框（ND2 setFindText("") / setReplaceFindText("") / setDirFindText("")）
+            win.SetFindText(string.Empty);
+            win.SetReplaceFindText(string.Empty);
+            win.SetDirFindText(string.Empty);
+        }
+
+        win.Show();
+        win.Activate();
+        win.KeywordWinGetFocus(tabIndex);
     }
+
+    /// <summary>Ctrl+F / 菜单「查找/替换」：打开查找页签（ND2 slot_find，ccnotepad.cpp:6963）</summary>
+    private void ShowFindReplace() => ShowFindWindow(0);
+
+    /// <summary>Ctrl+H / 菜单「替换」：打开替换页签（ND2 slot_replace，ccnotepad.cpp:7161）</summary>
+    private void ShowReplace() => ShowFindWindow(1);
+
+    /// <summary>菜单「在目录查找」：打开目录查找页签（ND2 slot_findInDir，ccnotepad.cpp:6958）</summary>
+    private void ShowDirFind() => ShowFindWindow(2);
+
+    /// <summary>菜单「标记」：打开标记页签（ND2 slot_markHighlight，ccnotepad.cpp:7173）</summary>
+    private void ShowMark() => ShowFindWindow(3);
 
     /// <summary>
-    /// 把面板上的条件落成宿主状态：面板开着时每次动作都同步一次，
-    /// 关掉面板后 F3/F4 仍沿用最后一次条件（ND2 的行为）。
+    /// F3 / 菜单「查找下一个」（ND2 slot_findNext，ccnotepad.cpp:9714）。
+    /// ND2 新版「设置」页可选 F3/F4 行为：「跟随上次查找框中的查找内容」（出厂，走查找窗口）或
+    /// 「跟随当前选中的文本字段」（有选区时按设置页的全词/大小写开关直接查选区）。
     /// </summary>
-    private void CommitFindState()
+    private void FindNext()
     {
-        if (FindReplacePanel.Visibility != Visibility.Visible) return;
-        _lastFind = FindReplacePanel.CurrentFind;
-        _lastReplace = FindReplacePanel.CurrentReplace;
-        _wrapAround = FindReplacePanel.WrapAround;
-        _backwardSearch = FindReplacePanel.Backward;
-        // 顺手进下拉历史（ND2 的 QCompleter 历史同源）
-        FindReplacePanel.Remember(_lastFind.Text, _lastReplace);
-    }
-
-    /// <summary>面板「查找下一个」按钮：先同步面板条件再查</summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnFindNextRequested(object? sender, EventArgs e)
-    {
-        CommitFindState();
-        FindNext();
-    }
-
-    /// <summary>面板「查找上一个」按钮：先同步面板条件再反向查</summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnFindPreviousRequested(object? sender, EventArgs e)
-    {
-        CommitFindState();
-        FindPrevious();
-    }
-
-    /// <summary>ND2「计数(T)」：结果写状态栏（"计数 %1 次匹配 '%2'"），找不到时蜂鸣</summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnCountRequested(object? sender, EventArgs e)
-    {
-        CommitFindState();
-        var editor = GetCurrentEditor();
-        if (editor == null || _lastFind.IsEmpty)
+        // 跟随选中模式：有选区时用选区文本查（设置页的两个开关控制全词/大小写）
+        if (SettingsService.Current.F3F4FollowSelection)
         {
-            StatusBarMessage("查找字段为空");
+            var sel = GetCurrentEditor()?.SelectedText;
+            if (!string.IsNullOrEmpty(sel) && !sel.Contains('\n'))
+            {
+                EnsureFindWindow();
+                _findWindow!.RunOneShotFind(sel, SettingsService.Current.F3F4WholeWord,
+                    SettingsService.Current.F3F4CaseSensitive, backward: false);
+                return;
+            }
+        }
+
+        if (_findWindow is { IsVisible: true })
+        {
+            _findWindow.SetCurrentTab(0);
+            _findWindow.FindNext();
             return;
         }
-        int count = editor.CountMatches(_lastFind);
-        FindReplacePanel.SetMatchCount(count);
-        StatusBarMessage($"计数 {count} 次匹配 '{_lastFind.Text}'");
-        if (count == 0) System.Media.SystemSounds.Beep.Play();
+        ShowFindWindow(0);
+        _findWindow?.FindNext();
     }
 
-    /// <summary>菜单「在当前文件中计数」的 Click 转发（RoutedEventArgs 派生自 EventArgs，可直接复用）</summary>
-    /// <param name="sender">菜单项，转发给面板计数逻辑（未使用）</param>
-    /// <param name="e">RoutedEventArgs，原样转发</param>
-    private void OnCountInFile(object sender, RoutedEventArgs e) => OnCountRequested(sender, e);
-
-    /// <summary>替换当前命中处然后自动找下一个；查找词为空时蜂鸣提示</summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnReplaceRequested(object? sender, EventArgs e)
+    /// <summary>F4 / 菜单「查找上一个」：行为同 <see cref="FindNext"/>，方向反向（ND2 slot_findPrev，ccnotepad.cpp:9740）</summary>
+    private void FindPrevious()
     {
-        CommitFindState();
-        var editor = GetCurrentEditor();
-        if (editor == null) return;
-        if (_lastFind.IsEmpty)
+        // 跟随选中模式：有选区时用选区文本反向查
+        if (SettingsService.Current.F3F4FollowSelection)
         {
-            StatusBarMessage("查找字段为空");
-            System.Media.SystemSounds.Beep.Play();
+            var sel = GetCurrentEditor()?.SelectedText;
+            if (!string.IsNullOrEmpty(sel) && !sel.Contains('\n'))
+            {
+                EnsureFindWindow();
+                _findWindow!.RunOneShotFind(sel, SettingsService.Current.F3F4WholeWord,
+                    SettingsService.Current.F3F4CaseSensitive, backward: true);
+                return;
+            }
+        }
+
+        if (_findWindow is { IsVisible: true })
+        {
+            _findWindow.SetCurrentTab(0);
+            _findWindow.FindPrev();
             return;
         }
-
-        editor.ReplaceCurrent(_lastFind, _lastReplace);
-        FindNext();
+        ShowFindWindow(0);
+        _findWindow?.FindPrev();
     }
 
-    /// <summary>当前文件全部替换：先确认，结果只写状态栏（ND2 findwin.cpp:2324 口径）</summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnReplaceAllRequested(object? sender, EventArgs e)
+    /// <summary>菜单「计数(T)」：走查找窗口的计数槽（ND2 countBt → slot_findCount）</summary>
+    private void OnCountInFile(object sender, RoutedEventArgs e)
     {
-        CommitFindState();
-        var editor = GetCurrentEditor();
-        if (editor == null) return;
-        if (_lastFind.IsEmpty)
-        {
-            StatusBarMessage("查找字段为空");
-            System.Media.SystemSounds.Beep.Play();
-            return;
-        }
-
-        // ND2 replaceAll（findwin.cpp:2324）：先确认，替换完只写状态栏，不弹结果框
-        if (MessageBox.Show(this, "是否确认在当前打开的文档中替换？", "在当前文件中替换所有",
-                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-
-        int count = editor.ReplaceAll(_lastFind, _lastReplace);
-        // 替换完的剩余命中数回填面板计数框
-        FindReplacePanel.SetMatchCount(editor.CountMatches(_lastFind));
-        StatusBarMessage($"替换完成，一共 {count} 处替换！");
+        var win = EnsureFindWindow();
+        win.Show();
+        win.Activate();
+        win.RunFindCount();
     }
 
-    /// <summary>
-    /// ND2 slot_replaceAllInOpenDoc（findwin.cpp:2379）：确认框 → 逐个文档全部替换，
-    /// 只读文档跳过，最后按「在打开的文档中替换：%1 处已经被替换。」汇报。
-    /// </summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnReplaceAllInOpenedRequested(object? sender, EventArgs e)
+    /// <summary>菜单「在当前文件中查找」：走查找窗口的 findAllInOpenDoc(当前下标)（ND2 slot_findAllInCurDoc）</summary>
+    private void OnFindAllInCurrentDoc(object sender, RoutedEventArgs e)
     {
-        CommitFindState();
-        if (_lastFind.IsEmpty)
-        {
-            StatusBarMessage("查找字段为空");
-            System.Media.SystemSounds.Beep.Play();
-            return;
-        }
-        if (MessageBox.Show(this, "是否确认在所有打开的文档中替换？", "替换所有打开的文档",
-                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-
-        int replaced = 0;
-        int touched = 0;
-        foreach (var doc in _documents)
-        {
-            var editor = GetEditor(doc);
-            if (editor == null || editor.ReadOnly) continue;      // 只读的文档不能替换
-            int count = editor.ReplaceAll(_lastFind, _lastReplace);
-            if (count > 0) touched++;
-            replaced += count;
-        }
-        StatusBarMessage($"在打开的文档中替换：{replaced} 处已经被替换。（{touched} 个文件）");
+        var win = EnsureFindWindow();
+        win.Show();
+        win.Activate();
+        win.RunFindAllInCurrentDoc();
     }
 
-    /// <summary>Mark 面板「标记全部」：用当前轮色槽（或面板选定色槽）高亮所有命中，withBookmark=true 时同时加书签</summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="withBookmark">true 表示「标记并加书签」（菜单项与面板按钮共用本方法）</param>
-    private void OnMarkRequested(object? sender, bool withBookmark)
+    /// <summary>菜单「查找所有打开文件」：走查找窗口的 findAllInOpenDoc(-1)（ND2 slot_findAllInOpenDoc）</summary>
+    private void OnFindAllInOpenedFiles(object sender, RoutedEventArgs e)
     {
-        CommitFindState();
+        var win = EnsureFindWindow();
+        win.Show();
+        win.Activate();
+        win.RunFindAllInOpenDoc();
+    }
+
+    /// <summary>菜单「提取正则结果到剪切板」：走查找窗口的 on_copyReFindResult</summary>
+    private void OnCopyRegexResultRequested(object? sender, EventArgs e)
+    {
+        var win = EnsureFindWindow();
+        win.Show();
+        win.Activate();
+        win.RunCopyRegexResult();
+    }
+
+    /// <summary>ND2 slot_wordHighlight（F8）：有选区用选区，否则取光标处的词，交查找窗口的 markAllWord 静默标记</summary>
+    /// <param name="fixedSlot">固定色槽索引（来自「标记颜色」子菜单）；null 表示用当前色</param>
+    private void WordHighlight(int? fixedSlot = null)
+    {
         var editor = GetCurrentEditor();
         if (editor == null) return;
-        if (_lastFind.IsEmpty)
+
+        // 色槽：菜单指定时用指定色，否则用设置里的当前色（ND2 CCNotePad::s_curMarkColorId）
+        int slot = fixedSlot ?? Math.Clamp(SettingsService.Current.MarkColorSlot, 1, EditorControl.MarkColorCount);
+        SettingsService.Current.MarkColorSlot = slot;
+
+        string word = editor.SelectedText;
+        if (word.Length == 0 || word.Contains('\n')) word = editor.WordAtCaret();
+        if (word.Length == 0) return;
+
+        // 先按记录清掉旧标记（ND2 slot_wordHighlight 的取消逻辑），同色就取消不再重标
+        var existing = editor.GetMarkRecordSlot(word);
+        if (existing != 0)
         {
-            StatusBarMessage("标记字段为空！");
-            System.Media.SystemSounds.Beep.Play();
-            return;
+            editor.ClearMarkRecord(word);
+            if (existing == slot) return;
         }
 
-        // 色槽由面板轮转给出（ND2 的 5 色轮转标记）
-        int slot = FindReplacePanel.TakeMarkSlot();
-        int count = withBookmark ? editor.MarkAllWithBookmark(_lastFind, slot) : editor.MarkAll(_lastFind, slot);
-        FindReplacePanel.SetMatchCount(count);
-        StatusBarMessage(withBookmark ? $"已标记 {count} 处并加书签" : $"已标记 {count} 处");
+        // 走查找窗口的 markAllWord：强制区分大小写、取消全词匹配
+        var win = EnsureFindWindow();
+        win.MarkAllWord(word);
     }
 
-    /// <summary>ND2 Mark tab 的 Clear Mark：只清当前这个词的标记</summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnClearMarkRequested(object? sender, EventArgs e)
-    {
-        CommitFindState();
-        var editor = GetCurrentEditor();
-        if (editor == null) return;
-        if (_lastFind.IsEmpty)
-        {
-            StatusBarMessage("标记字段为空");
-            return;
-        }
-        int cleared = editor.ClearMarkOf(_lastFind.Text);
-        StatusBarMessage($"已清除「{_lastFind.Text}」的 {cleared} 处标记");
-    }
+    /// <summary>菜单/工具栏「单词高亮」的 Click 转发</summary>
+    /// <param name="sender">菜单/工具栏项，未使用</param>
+    /// <param name="e">RoutedEventArgs，未使用</param>
+    private void OnWordHighlight(object sender, RoutedEventArgs e) => WordHighlight();
 
-    /// <summary>ND2 的 Clear All / 工具栏「清除所有高亮」(F7)：五种标记色一起清</summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnClearAllMarkRequested(object? sender, EventArgs e)
-    {
-        GetCurrentEditor()?.ClearAllMarks();
-        StatusBarMessage("已清除全部高亮");
-    }
+    /// <summary>工具栏「清除所有高亮」的 Click 转发</summary>
+    /// <param name="sender">工具栏按钮，未使用</param>
+    /// <param name="e">RoutedEventArgs，未使用</param>
+    private void OnClearAllHighlight(object sender, RoutedEventArgs e) => ClearAllMarks();
 
-    /// <summary>F7/快捷键路径的清高亮：与 OnClearAllMarkRequested 同动作，只是入口不同</summary>
+    /// <summary>ND2 的 Clear All / F7：五种标记色一起清（ND2 slot_clearMark，ccnotepad.cpp:7186）</summary>
     private void ClearAllMarks()
     {
         var editor = GetCurrentEditor();
@@ -2096,28 +2565,6 @@ public partial class MainWindow : Window
         editor.ClearAllMarks();
         StatusBarMessage("已清除全部高亮");
     }
-
-    /// <summary>ND2 工具栏「单词高亮」(F8)：选中就用选区，否则光标处的词；再按一次取消</summary>
-    /// <param name="fixedSlot">固定色槽索引（来自「标记颜色」子菜单）；null 表示用当前轮转色槽</param>
-    private void WordHighlight(int? fixedSlot = null)
-    {
-        var editor = GetCurrentEditor();
-        if (editor == null) return;
-        // 从「标记颜色」菜单过来时用指定色，不吃轮色；轮色只属于 Mark 面板那套
-        int slot = fixedSlot ?? FindReplacePanel.TakeMarkSlot();
-        int count = editor.ToggleWordMark(slot);
-        StatusBarMessage(count == 0 ? "已取消当前单词的高亮" : $"已高亮当前单词：{count} 处");
-    }
-
-    /// <summary>菜单/工具栏「单词高亮」的 Click 转发</summary>
-    /// <param name="sender">菜单/工具栏项，未使用</param>
-    /// <param name="e">RoutedEventArgs，未使用（色槽由 WordHighlight 自己轮转）</param>
-    private void OnWordHighlight(object sender, RoutedEventArgs e) => WordHighlight();
-
-    /// <summary>工具栏「清除所有高亮」的 Click 转发</summary>
-    /// <param name="sender">工具栏按钮，未使用</param>
-    /// <param name="e">RoutedEventArgs，未使用</param>
-    private void OnClearAllHighlight(object sender, RoutedEventArgs e) => ClearAllMarks();
 
     /// <summary>
     /// 「查找→标记颜色」：照 ND2 的 QActionGroup（ccnotepad.cpp:2130-2171），5 个色块单选，
@@ -2151,102 +2598,30 @@ public partial class MainWindow : Window
                 {
                     if (obj is MenuItem mi) mi.IsChecked = ReferenceEquals(mi, item);
                 }
-                FindReplacePanel.SelectMarkColorSlot(slot);
+                SettingsService.Current.MarkColorSlot = slot;
+                SettingsService.Save();
                 WordHighlight(slot);
             };
             MarkColorMenu.Items.Add(item);
         }
     }
 
-    /// <summary>面板关闭按钮：收起面板、清掉查找高亮并把焦点还给编辑器</summary>
-    /// <param name="sender">查找替换面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnFindCloseRequested(object? sender, EventArgs e)
-    {
-        FindReplacePanel.Visibility = Visibility.Collapsed;
-        var editor = GetCurrentEditor();
-        editor?.ClearFindHighlight();
-        editor?.FocusEditor();
-    }
+    /// <summary>菜单「标记」的 Click 转发：打开查找窗口的标记页签（ND2 工具栏「标记」→ slot_markHighlight）</summary>
+    /// <param name="sender">菜单项，未使用</param>
+    /// <param name="e">RoutedEventArgs，未使用</param>
+    private void OnShowMark(object sender, RoutedEventArgs e) => ShowMark();
 
-    // ==================== 目录查找 / 替换 ====================
+    // ==================== 目录查找 / 替换（ND2 FindWin tab_dirfind） ====================
 
-    /// <summary>打开目录查找面板（Ctrl+Shift+A）：默认根目录取当前文件所在目录，单行短选区预填关键词</summary>
-    private void ShowDirFind()
-    {
-        var doc = _currentDocument;
-        string root = doc?.FilePath.Length > 0
-            ? Path.GetDirectoryName(doc.FilePath) ?? Environment.CurrentDirectory
-            : Environment.CurrentDirectory;
-
-        // 预填词限制在 100 字符内（比查找面板的 200 严，目录级关键词一般很短）
-        string selected = GetCurrentEditor()?.SelectedText ?? string.Empty;
-        DirFindPanel.Visibility = Visibility.Visible;
-        DirFindPanel.Prepare(root, selected.Length is > 0 and < 100 ? selected : null);
-    }
-
-    /// <summary>菜单「目录中查找」的 Click 转发</summary>
+    /// <summary>目录查找页签的入口已在 <see cref="ShowDirFind"/>；此处保留「菜单 Click 转发」供 XAML 绑定</summary>
     /// <param name="sender">菜单项，未使用</param>
     /// <param name="e">RoutedEventArgs，未使用</param>
     private void OnShowDirFind(object sender, RoutedEventArgs e) => ShowDirFind();
 
-    /// <summary>目录查找面板关闭：收起并把焦点还给编辑器</summary>
-    /// <param name="sender">目录查找面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnDirFindCloseRequested(object? sender, EventArgs e)
-    {
-        DirFindPanel.Visibility = Visibility.Collapsed;
-        GetCurrentEditor()?.FocusEditor();
-    }
-
-    /// <summary>双击结果：必要时先打开文件，再选中文本并滚动到可见处</summary>
-    /// <param name="sender">目录查找面板的事件源，未使用</param>
-    /// <param name="match">被双击的那条命中记录（文件路径 + 行号 + 列范围）</param>
-    private void OnDirMatchJumpRequested(object? sender, DirMatch match)
-    {
-        // 路径忽略大小写匹配已开标签（Windows 文件系统不区分大小写）
-        Document? doc = _documentItems.Keys.FirstOrDefault(
-            d => string.Equals(d.FilePath, match.FilePath, StringComparison.OrdinalIgnoreCase));
-
-        if (doc == null)
-        {
-            // 没开过 → 走完整打开流程；OpenFile 成功后 _currentDocument 即新文档
-            OpenFile(match.FilePath);
-            doc = _currentDocument;
-        }
-        else
-        {
-            SelectDocument(doc);
-        }
-
-        // 行号转 0 基：结果里的 Line 是给人看的 1 基
-        var editor = doc == null ? null : GetEditor(doc);
-        if (editor == null) return;
-        editor.GoToLine(match.Line - 1);
-        editor.SelectInLine(match.Line - 1, match.Column, match.Length);
-        editor.FocusEditor();
-        StatusBarMessage($"{Path.GetFileName(match.FilePath)} 行 {match.Line}");
-    }
-
-    /// <summary>目录替换写盘后，未修改过的同名标签页重读磁盘，避免屏幕上还是旧内容</summary>
-    /// <param name="sender">目录查找面板的事件源，未使用</param>
-    /// <param name="changedPaths">本次被写盘的目录替换受影响文件列表</param>
-    private void OnDirReplaceCompleted(object? sender, IReadOnlyList<string> changedPaths)
-    {
-        var affected = changedPaths.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        int reloaded = 0;
-        // ToList() 快照：遍历期间 ReloadFromDiskQuietly 不会动集合，但保持防御性写法
-        foreach (var doc in _documentItems.Keys.ToList())
-        {
-            if (doc.FilePath.Length == 0 || !affected.Contains(Path.GetFullPath(doc.FilePath))) continue;
-            var editor = GetEditor(doc);
-            if (editor == null) continue;
-            if (doc.IsDirty) continue;   // 有未保存改动时不覆盖用户内容
-            ReloadFromDiskQuietly(doc, editor);
-            reloaded++;
-        }
-        if (reloaded > 0) StatusBarMessage($"目录替换完成，已刷新 {reloaded} 个打开的标签页");
-    }
+    /// <summary>菜单「替换」的 Click 转发：打开查找窗口的替换页签</summary>
+    /// <param name="sender">菜单项，未使用</param>
+    /// <param name="e">RoutedEventArgs，未使用</param>
+    private void OnShowReplace(object sender, RoutedEventArgs e) => ShowReplace();
 
     /// <summary>替换后的重载不再逐个弹窗确认</summary>
     /// <param name="doc">需要重读磁盘的文档（同时更新其编码与快照）</param>
@@ -2475,29 +2850,10 @@ public partial class MainWindow : Window
 
     // ==================== 列编辑 ====================
 
-    /// <summary>列编辑窗口单例引用（一个窗口绑定一个编辑器的当前列上下文）</summary>
-    private ColumnEditWindow? _columnEditWindow;
-
-    /// <summary>菜单「列编辑…」：为当前编辑器开列编辑窗口；已有窗口则激活</summary>
+    /// <summary>菜单「列编辑（多行插入）…」：与 Alt+X 开同一个列编辑窗口（ND2 slot_columnBlockEdit 一个入口）</summary>
     /// <param name="sender">菜单项，未使用</param>
     /// <param name="e">RoutedEventArgs，未使用</param>
-    private void OnColumnEdit(object sender, RoutedEventArgs e)
-    {
-        var editor = GetCurrentEditor();
-        if (editor == null)
-        {
-            StatusBarMessage("先打开一个文件再做列编辑");
-            return;
-        }
-        if (_columnEditWindow != null)
-        {
-            _columnEditWindow.Activate();
-            return;
-        }
-        _columnEditWindow = new ColumnEditWindow(editor) { Owner = this };
-        _columnEditWindow.Closed += (_, _) => _columnEditWindow = null;
-        _columnEditWindow.Show();
-    }
+    private void OnColumnEdit(object sender, RoutedEventArgs e) => OpenColumnEditor();
 
     /// <summary>在当前选区各行行首插入「1. 2. 3.」序号；从末行往上插，避免先插入使后面行号漂移</summary>
     /// <param name="sender">菜单项，未使用</param>
@@ -2525,173 +2881,68 @@ public partial class MainWindow : Window
 
     // ==================== 哈希计算 ====================
 
-    /// <summary>哈希窗口单例引用；内容以回调方式现取，避免窗口持有旧文本快照</summary>
-    private HashWindow? _hashWindow;
-
-    /// <summary>打开哈希计算窗口：传「取选区」「取全文」两个回调，窗口按需拉取最新内容</summary>
+    /// <summary>
+    /// 打开哈希计算窗口（ND2 on_md5hash，ccnotepad.cpp:10045-10050）：
+    /// 每次点菜单都新建一个非模态窗口（Qt::Window + WA_DeleteOnClose，不单例复用），传
+    /// 「取选区」「取全文」两个回调，窗口按需拉取最新内容。
+    /// </summary>
     private void ShowHash()
     {
-        if (_hashWindow != null)
-        {
-            _hashWindow.Activate();
-            return;
-        }
-        _hashWindow = new HashWindow(
+        var win = new HashWindow(
             () => GetCurrentEditor()?.SelectedText ?? string.Empty,
             () => GetCurrentEditor()?.GetContent() ?? string.Empty)
         {
             Owner = this,
         };
-        _hashWindow.Closed += (_, _) => _hashWindow = null;
-        _hashWindow.Show();
+        win.Show();
         StatusBarMessage("哈希计算：选中文本 / 整个文档 / 剪贴板 / 文件");
     }
+
+    /// <summary>
+    /// 菜单「插件 → 插件管理…」（ND2 slot_pluginMgr，ccnotepad.cpp:1722-1729）：
+    /// 非模态、WA_DeleteOnClose、每次点菜单新建一个管理窗（Esc 关闭）。
+    /// </summary>
+    /// <param name="sender">菜单项，未使用</param>
+    /// <param name="e">RoutedEventArgs，未使用</param>
+    private void OnPluginManager(object sender, RoutedEventArgs e)
+    {
+        var win = new PluginManagerWindow { Owner = this };
+        win.Show();
+        win.Activate();
+    }
+
+    /// <summary>
+    /// 菜单「反馈注册 → 捐赠…」（ND2 slot_donate，ccnotepad.cpp:8569-8578）：
+    /// 非模态独立窗口（Qt::Window + WA_DeleteOnClose），每次新建。
+    /// </summary>
+    /// <param name="sender">菜单项，未使用</param>
+    /// <param name="e">RoutedEventArgs，未使用</param>
+    private void OnDonate(object sender, RoutedEventArgs e)
+    {
+        var win = new DonateWindow { Owner = this };
+        win.Show();
+        win.Activate();
+    }
+
+    /// <summary>
+    /// 菜单「反馈注册 → 问题反馈…」（ND2 actionCC_Pad → slot_about，ccnotepad.ui:2623-2630：
+    /// BugFix 入口实际就是打开关于框）。
+    /// </summary>
+    /// <param name="sender">菜单项，未使用</param>
+    /// <param name="e">RoutedEventArgs，未使用</param>
+    private void OnFeedback(object sender, RoutedEventArgs e) => ShowAbout();
 
     /// <summary>菜单「哈希计算」的 Click 转发（Ctrl+Alt+H 也走 ShowHash）</summary>
     /// <param name="sender">菜单项，未使用</param>
     /// <param name="e">RoutedEventArgs，未使用</param>
     private void OnShowHash(object sender, RoutedEventArgs e) => ShowHash();
 
-    // ==================== 当前文件查找全部 / 批量查找 ====================
-
-    /// <summary>结果列表对应的是哪个文档，跳转时即使已切标签也要回到它</summary>
-    private Document? _searchHitsOwner;
-
-    /// <summary>「查找所有打开文件」时逐条命中的归属文档；用引用比较，避免相同行列的两条命中互相覆盖</summary>
-    private readonly Dictionary<SearchHit, Document> _searchHitOwners = new(ReferenceEqualityComparer.Instance);
-
-    /// <summary>「在当前文件中查找全部」（多关键词）：把面板的查找词按行拆成关键词表查当前文件</summary>
-    /// <param name="sender">菜单项，未使用</param>
-    /// <param name="e">RoutedEventArgs，未使用</param>
-    private void OnFindAllInFile(object sender, RoutedEventArgs e)
-    {
-        CommitFindState();
-        if (_lastFind.IsEmpty)
-        {
-            StatusBarMessage("查找字段为空");
-            return;
-        }
-        RunInFileSearch(new[] { _lastFind.Text }, _lastFind);
-    }
-
-    /// <summary>ND2「在当前文件中查找」：把查找框的条件当多关键词表来查当前文件</summary>
-    /// <param name="sender">菜单项，转发给 OnFindAllInFile</param>
-    /// <param name="e">RoutedEventArgs，原样转发</param>
-    private void OnFindAllInCurrentDoc(object sender, RoutedEventArgs e) => OnFindAllInFile(sender, e);
-
-    /// <summary>
-    /// ND2「查找所有打开文件」：遍历所有标签页的缓冲区（含未保存内容），
-    /// 结果按标签页分组并列在同一个面板里，双击跳回命中的那个标签页。
-    /// </summary>
-    /// <param name="sender">菜单项，未使用</param>
-    /// <param name="e">RoutedEventArgs，未使用</param>
-    private void OnFindAllInOpenedFiles(object sender, RoutedEventArgs e)
-    {
-        CommitFindState();
-        if (_lastFind.IsEmpty)
-        {
-            StatusBarMessage("查找字段为空");
-            return;
-        }
-        if (_documents.Count == 0)
-        {
-            StatusBarMessage("没有打开的文件");
-            return;
-        }
-
-        // 每条命中记录归属文档（引用作键），跳回时才不会跳错标签
-        _searchHitOwners.Clear();
-        _searchHitsOwner = null;
-        var all = new List<SearchHit>();
-        int hitFiles = 0;
-        int askTimes = 0;
-        foreach (var doc in _documents)
-        {
-            var editor = GetEditor(doc);
-            if (editor == null) continue;
-
-            // 查缓冲区而非磁盘：未保存的改动也要参与（ND2 同款）
-            var hits = InFileSearch.FindAll(editor.GetContent(), new[] { _lastFind }, sourceLabel: doc.DisplayName);
-            if (hits.Count == 0) continue;
-            hitFiles++;
-            all.AddRange(hits);
-            foreach (var hit in hits) _searchHitOwners[hit] = doc;
-
-            // 硬上限 MaxHits 到了直接停；与 ND2 一样，总数跨过 2000 / 4000 各问一次
-            if (all.Count >= InFileSearch.MaxHits) break;
-            if ((askTimes == 0 && all.Count > InFileSearch.AskAtFirst)
-                || (askTimes == 1 && all.Count > InFileSearch.AskAtSecond))
-            {
-                askTimes++;
-                if (!AskContinue(hitFiles, all.Count)) break;
-            }
-        }
-
-        SearchResultsPanel.ShowResults($"全部打开文件（{hitFiles}/{_documents.Count} 个文件命中）·「{_lastFind.Text}」", all);
-        StatusBarMessage($"查找完成，一共 {all.Count} 处发现在 {hitFiles} 个文件！");
-        // 结果面板负责展示，编辑器里的高亮撤掉免得屏幕花
-        GetCurrentEditor()?.ClearFindHighlight();
-    }
-
-    /// <summary>菜单「批量查找」的 Click 转发</summary>
-    /// <param name="sender">菜单项，未使用</param>
-    /// <param name="e">RoutedEventArgs，未使用</param>
-    private void OnBatchFind(object sender, RoutedEventArgs e) => ShowBatchFind();
-
-    /// <summary>
-    /// ND2「提取正则结果到剪切板」(copyReResultBt)：只在正则模式可用，
-    /// 一边把结果列进结果面板，一边把每处匹配到的文本逐行写进剪切板。
-    /// </summary>
-    /// <param name="sender">结果面板的事件源，未使用</param>
-    /// <param name="e">标准 EventArgs，未使用</param>
-    private void OnCopyRegexResultRequested(object? sender, EventArgs e)
-    {
-        CommitFindState();
-        var editor = GetCurrentEditor();
-        if (editor == null) return;
-
-        if (_lastFind.IsEmpty)
-        {
-            StatusBarMessage("查找字段为空");
-            System.Media.SystemSounds.Beep.Play();
-            return;
-        }
-        // ND2 明确限定正则模式：非正则时状态栏原话劝退
-        if (_lastFind.Mode != SearchMode.Regex)
-        {
-            StatusBarMessage("只在正则查找模式才能使用该功能！");
-            System.Media.SystemSounds.Beep.Play();
-            return;
-        }
-
-        RunInFileSearch(new[] { _lastFind.Text }, _lastFind);
-        var texts = editor.CollectMatchTexts(_lastFind);
-        if (texts.Count == 0)
-        {
-            StatusBarMessage($"没有找到 '{_lastFind.Text}'");
-            System.Media.SystemSounds.Beep.Play();
-            return;
-        }
-
-        try
-        {
-            // 每处匹配一行写进剪贴板
-            System.Windows.Clipboard.SetText(string.Join("\n", texts));
-            StatusBarMessage($"查找完成，一共 {texts.Count} 处发现，目标结果字段已经提取到剪切板。");
-        }
-        catch
-        {
-            StatusBarMessage("剪切板被其它程序占用，提取失败");
-        }
-    }
-
-    /// <summary>Ctrl+Alt+F 的落点：等价于菜单「在当前文件中查找全部」</summary>
-    private void RunFindAllShortcut() => OnFindAllInFile(this, new RoutedEventArgs());
+    // ==================== 批量查找替换（ND2 BatchFindReplace） ====================
 
     /// <summary>ND2 是同一个非模态窗口（QPointer 单例），可边切标签边点动作</summary>
     private BatchFindReplaceWindow? _batchFindWindow;
 
-    /// <summary>打开/激活批量查找替换窗口；它拿「当前编辑器」与「轮色槽」两个回调与主窗口联动</summary>
+    /// <summary>打开/激活批量查找替换窗口；它拿「当前编辑器」与「当前标记色槽」两个回调与主窗口联动</summary>
     private void ShowBatchFind()
     {
         if (_batchFindWindow != null)
@@ -2699,92 +2950,30 @@ public partial class MainWindow : Window
             _batchFindWindow.Activate();
             return;
         }
-        _batchFindWindow = new BatchFindReplaceWindow(GetCurrentEditor, FindReplacePanel.TakeMarkSlot) { Owner = this };
+        _batchFindWindow = new BatchFindReplaceWindow(
+            GetCurrentEditor,
+            () => Math.Clamp(SettingsService.Current.MarkColorSlot, 1, EditorControl.MarkColorCount))
+        { Owner = this };
         _batchFindWindow.Closed += (_, _) => _batchFindWindow = null;
         _batchFindWindow.Show();
     }
 
-    /// <summary>在当前文档跑多关键词查找并填充结果面板（各入口的公共尾部）</summary>
-    /// <param name="terms">关键词列表（每行一个，已去掉空行）</param>
-    /// <param name="proto">搜索条件原型：是否区分大小写/全词/正则等，逐词复用它</param>
-    private void RunInFileSearch(IReadOnlyList<string> terms, SearchCondition proto)
-    {
-        var doc = _currentDocument;
-        var editor = GetCurrentEditor();
-        if (doc == null || editor == null) return;
-
-        // 每个关键词共享同一套条件（大小写/正则等），只换 Text
-        var conditions = terms.Select(t => proto with { Text = t }).ToList();
-        var hits = InFileSearch.FindAll(editor.GetContent(), conditions, AskContinue, doc.DisplayName);
-        _searchHitOwners.Clear();
-        _searchHitsOwner = doc;
-        SearchResultsPanel.ShowResults($"{doc.DisplayName}（{terms.Count} 个关键词）", hits);
-        StatusBarMessage($"查找完成，一共 {hits.Count} 处发现。");
-
-        // ND2 的多关键词查找只出结果列表；编辑器高亮只有一个 indicator，单关键词时才铺
-        if (terms.Count == 1) editor.HighlightAllMatches(conditions[0]);
-        else editor.ClearFindHighlight();
-    }
-
-    /// <summary>ND2 的「是否继续查找？」：命中数跨过阈值时询问，选否就停止收集</summary>
-    /// <param name="hitFiles">当前已命中的文件数（用于文案）</param>
-    /// <param name="matches">当前已命中的匹配总数（用于文案）</param>
-    /// <returns>true 表示继续收集；false 表示到此为止</returns>
-    private bool AskContinue(int hitFiles, int matches)
-        => MessageBox.Show(this,
-               $"查找结果已经有 {matches} 处在 {hitFiles} 个文件中，结果太多会比较慢，是否继续查找？",
-               "是否继续查找？", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
-
-    /// <summary>结果面板双击一条命中：跳回归属文档并选中该处文本</summary>
-    /// <param name="hit">被双击的命中记录（归属文档键 + 行/列位置 + 匹配文本）</param>
-    private void OnSearchHitJumpRequested(SearchHit hit)
-    {
-        // 归属优先级：「查找所有打开文件」的逐条记录 → 单文件查找的整表记录 → 当前文档
-        var doc = _searchHitOwners.TryGetValue(hit, out var owner) ? owner : _searchHitsOwner ?? _currentDocument;
-        if (doc == null) return;
-        if (!ReferenceEquals(doc, _currentDocument)) SelectDocument(doc);
-
-        var editor = GetEditor(doc);
-        if (editor == null) return;
-        // 结果里是 1 基行/列，编辑器 API 是 0 基
-        editor.GoToLine(hit.Line - 1);
-        editor.SelectInLine(hit.Line - 1, hit.Column - 1, hit.Length);
-        editor.FocusEditor();
-        StatusBarMessage($"行 {hit.Line}，列 {hit.Column}：{hit.Term}");
-    }
-
-    /// <summary>结果面板关闭：清空列表与归属映射，顺带撤掉编辑器里的查找高亮</summary>
-    private void OnSearchResultsCloseRequested()
-    {
-        SearchResultsPanel.ClearResults();
-        _searchHitsOwner = null;
-        _searchHitOwners.Clear();
-        GetCurrentEditor()?.ClearFindHighlight();
-    }
-
-    /// <summary>查找下一个（F3）：用宿主上一次的 _lastFind/_wrapAround/_backwardSearch，找不到报状态栏</summary>
-    private void FindNext()
-    {
-        var editor = GetCurrentEditor();
-        if (editor == null || _lastFind.IsEmpty) return;
-        if (!editor.FindNext(_lastFind, _wrapAround, _backwardSearch))
-            StatusBarMessage($"没有找到「{_lastFind.Text}」");
-    }
-
-    /// <summary>查找上一个（Shift+F3 / F4）：强制反向，其余条件同 FindNext</summary>
-    private void FindPrevious()
-    {
-        var editor = GetCurrentEditor();
-        if (editor == null || _lastFind.IsEmpty) return;
-        if (!editor.FindNext(_lastFind, _wrapAround, backward: true))
-            StatusBarMessage($"没有找到「{_lastFind.Text}」");
-    }
+    /// <summary>菜单「批量查找」的 Click 转发</summary>
+    /// <param name="sender">菜单项，未使用</param>
+    /// <param name="e">RoutedEventArgs，未使用</param>
+    private void OnBatchFind(object sender, RoutedEventArgs e) => ShowBatchFind();
 
     // ==================== 跳转到行 ====================
 
-    /// <summary>Ctrl+G：输入行号跳过去；行号非法时警告框提示</summary>
+    /// <summary>Ctrl+G：输入行号跳过去（hex 文档改走地址跳转对话框）；行号非法时警告框提示</summary>
     private void GoToLine()
     {
+        // 十六进制视图按「地址」跳转（ND2 HexFileGoto），不按行号
+        if (_currentDocument?.IsHexView == true)
+        {
+            GotoHexAddress();
+            return;
+        }
         var editor = GetCurrentEditor();
         if (editor == null) return;
 
@@ -2831,12 +3020,12 @@ public partial class MainWindow : Window
     }
 
     // ND2 把这对按钮做成「hex 翻页 / 文本位置回退」两用，按当前标签的文档类型分支（ccnotepad.cpp:7969-8040）
-    /// <summary>位置回退（ND2 prePosBtn：文本态跳上一处编辑位置；hex 态本应翻页，未实现）</summary>
+    /// <summary>位置回退：文本态跳上一处编辑位置；hex 态翻上一页（ND2 ccnotepad.cpp:7969-8040 的两用按钮）</summary>
     private void GotoPrePos()
     {
         if (_currentDocument?.IsHexView == true)
         {
-            StatusBarMessage("十六进制翻页还没接（现在的 hex 是整篇渲染，没有分页）");
+            GotoHexPage(-1);
             return;
         }
         var editor = GetCurrentEditor();
@@ -2849,12 +3038,12 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>位置前进：与 GotoPrePos 成对的双栈另一侧</summary>
+    /// <summary>位置前进：文本态跳下一处编辑位置；hex 态翻下一页</summary>
     private void GotoNextPos()
     {
         if (_currentDocument?.IsHexView == true)
         {
-            StatusBarMessage("十六进制翻页还没接（现在的 hex 是整篇渲染，没有分页）");
+            GotoHexPage(1);
             return;
         }
         var editor = GetCurrentEditor();
@@ -2922,11 +3111,66 @@ public partial class MainWindow : Window
     }
 
     /// <summary>换主题字典并让所有编辑器重取颜色；DynamicResource 会自动传播到可视树</summary>
+    /// <summary>
+    /// 构建「主题样式」九档子菜单（ND2 Theme Style 菜单：Default/LightBlue/ThinBlue/RiceYellow/
+    /// Yellow/Silver/LavenderBlush/MistyRose/Dark，ccnotepad.ui 的 9 个 action）。
+    /// WPF 的 MenuItem 没有 QActionGroup 互斥，勾选自己收（见 <see cref="SyncThemeStyleMenuChecks"/>）。
+    /// </summary>
+    private void BuildThemeStyleMenu()
+    {
+        var names = new (ThemeService.ThemeStyle Style, string Label, string NddName)[]
+        {
+            (ThemeService.ThemeStyle.Default,      "默认",       "Default"),
+            (ThemeService.ThemeStyle.LightBlue,    "浅蓝",       "LightBlue"),
+            (ThemeService.ThemeStyle.ThinBlue,     "薄蓝",       "ThinBlue"),
+            (ThemeService.ThemeStyle.RiceYellow,   "宣纸黄",     "RiceYellow"),
+            (ThemeService.ThemeStyle.Yellow,       "纸黄",       "Yellow"),
+            (ThemeService.ThemeStyle.Silver,       "银色",       "Silver"),
+            (ThemeService.ThemeStyle.LavenderBlush,"淡紫红",     "LavenderBlush"),
+            (ThemeService.ThemeStyle.MistyRose,    "粉红",       "MistyRose"),
+            (ThemeService.ThemeStyle.Dark,         "暗色",       "Dark"),
+        };
+        foreach (var (style, label, _) in names)
+        {
+            var item = new MenuItem
+            {
+                Header = label,
+                IsCheckable = true,
+                Tag = style,
+            };
+            item.Click += (_, _) => SetTheme(style);
+            MenuThemeStyle.Items.Add(item);
+        }
+        SyncThemeStyleMenuChecks();
+    }
+
+    /// <summary>把「主题样式」子菜单的勾选态刷成当前样式（WPF 无 QActionGroup，勾要自己收）</summary>
+    private void SyncThemeStyleMenuChecks()
+    {
+        foreach (object obj in MenuThemeStyle.Items)
+        {
+            if (obj is MenuItem mi)
+                mi.IsChecked = Equals(mi.Tag, ThemeService.CurrentStyle);
+        }
+    }
+
+    /// <summary>设置里的主题串解析成 ThemeStyle：认枚举名；旧格式 "Dark"→暗色、其余→默认</summary>
+    /// <param name="value">设置文件里的主题串</param>
+    /// <returns>解析出的主题样式；认不得就回默认浅色</returns>
+    private static ThemeService.ThemeStyle ParseThemeStyle(string value)
+    {
+        if (Enum.TryParse<ThemeService.ThemeStyle>(value, out var style)) return style;
+        return value == "Dark" ? ThemeService.ThemeStyle.Dark : ThemeService.ThemeStyle.Default;
+    }
+
     private void ApplyThemeToUI()
     {
-        bool dark = ThemeService.CurrentTheme == ThemeService.ThemeMode.Dark;
+        bool dark = ThemeService.IsDark;
 
         // 目标主题字典（打包在组件资源里，用 pack 相对 Uri 载入）
+        // 浅色档共用 ThemeLight.xaml；非 Default 的浅色档再像 ND2 那样「同一张表换主色」
+        // （styleset.cpp setCommonStyle 的 styleSheet.replace("#EAF7FF", colorName)），
+        // 这里在加载后覆写三个颜色键，DynamicResource 会自动刷新整棵可视树。
         var newDict = new ResourceDictionary
         {
             Source = new Uri(
@@ -2934,6 +3178,17 @@ public partial class MainWindow : Window
                      : "/NotepadSharp;component/Resources/ThemeLight.xaml",
                 UriKind.Relative)
         };
+        if (!dark && ThemeService.CurrentStyle != ThemeService.ThemeStyle.Default)
+        {
+            newDict["BackgroundBrush"] = new SolidColorBrush(ThemeService.WpfBackground);
+            newDict["PanelBackground"] = new SolidColorBrush(ThemeService.WpfPanelBackground);
+            newDict["BorderBrush"] = new SolidColorBrush(ThemeService.WpfBorder);
+            // 菜单/控制类系统刷也跟着换，否则菜单底色还是灰白
+            newDict[System.Windows.SystemColors.MenuBrushKey] = new SolidColorBrush(ThemeService.WpfPanelBackground);
+            newDict[System.Windows.SystemColors.MenuBarBrushKey] = new SolidColorBrush(ThemeService.WpfPanelBackground);
+            newDict[System.Windows.SystemColors.ControlBrushKey] = new SolidColorBrush(ThemeService.WpfPanelBackground);
+        }
+        SyncThemeStyleMenuChecks();
 
         var appRes = Application.Current.Resources;
         var merged = appRes.MergedDictionaries;
@@ -2962,6 +3217,8 @@ public partial class MainWindow : Window
         {
             editor.ApplyTheme();
         }
+        // Markdown 预览跟着换配色（窗口开着才刷，省一次整篇重渲染）
+        if (_mdPreviewWin != null) UpdateMarkdownPreview();
     }
 
     // ==================== 显示选项 / 缩放 ====================
@@ -3085,9 +3342,9 @@ public partial class MainWindow : Window
 
     /// <summary>切到指定主题（菜单「亮色/暗色」直选，与 ToggleTheme 的互换相对）</summary>
     /// <param name="mode">目标主题枚举（Light/Dark），同时写入设置</param>
-    private void SetTheme(ThemeService.ThemeMode mode)
+    private void SetTheme(ThemeService.ThemeStyle style)
     {
-        ThemeService.SetTheme(mode);
+        ThemeService.SetTheme(style);
         ApplyThemeToUI();
     }
 
@@ -3707,7 +3964,7 @@ public partial class MainWindow : Window
     /// <param name="e">RoutedEventArgs，未使用</param>
     private void OnToggleReadOnly(object sender, RoutedEventArgs e) => ToggleReadOnly();
 
-    /// <summary>「以十六进制重新打开」：静默关旧标签，再按字节转储开新标签</summary>
+    /// <summary>「以十六进制重新打开」：静默关旧标签，再按分页十六进制视图开新标签</summary>
     /// <param name="sender">菜单项，未使用</param>
     /// <param name="e">RoutedEventArgs，未使用</param>
     private void OnReopenAsHex(object sender, RoutedEventArgs e)
@@ -3717,9 +3974,9 @@ public partial class MainWindow : Window
 
         try
         {
-            byte[] bytes = File.ReadAllBytes(doc.FilePath);
+            if (!File.Exists(doc.FilePath)) return;
             if (GetTab(doc) is { } tab) CloseTabSilently(tab);
-            OpenHexView(doc.FilePath, bytes);
+            OpenHexView(doc.FilePath);
         }
         catch (Exception ex)
         {
@@ -3807,14 +4064,27 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>Markdown 预览面板开关：打开时立刻渲染一次当前文档</summary>
+    /// <summary>
+    /// Markdown 预览开关（ND2 slot_mdPreview，ccnotepad.cpp:1910-1957）：
+    /// 没开就新建独立预览窗口并渲染当前文档；开着就关掉（窗口 ✕ 与菜单开关等价）。
+    /// </summary>
     private void ToggleMarkdown()
     {
-        MarkdownPanel.Visibility = MarkdownPanel.Visibility == Visibility.Visible
-            ? Visibility.Collapsed : Visibility.Visible;
+        // 已开：关掉（ND2 关窗走 WA_DeleteOnClose，这里由 ClosedByUser 事件清引用）
+        if (_mdPreviewWin != null)
+        {
+            _mdPreviewWin.Close();
+            return;
+        }
 
-        if (MarkdownPanel.Visibility == Visibility.Visible)
-            UpdateMarkdownPreview();
+        // ND2 slot_mdPreview 第 1 步：没有打开的文档就弹提示不开窗（ccnotepad.cpp:1912-1919）
+        if (GetCurrentEditor() == null) return;
+
+        var win = new Views.MarkdownPreviewWindow { Owner = this };
+        win.ClosedByUser += () => _mdPreviewWin = null;
+        _mdPreviewWin = win;
+        win.Show();
+        UpdateMarkdownPreview();
     }
 
     /// <summary>书签面板开关：打开时用当前编辑器重建书签列表</summary>
@@ -3830,14 +4100,28 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>渲染 Markdown 纯文本预览（RenderToPlainText：排版成等宽可读形态，不是 HTML）</summary>
+    /// <summary>
+    /// 渲染 Markdown 富文本预览。
+    /// Markdig 产 HTML → 套主题配色的完整 HTML 文档 → 交给预览窗口里的 WinForms WebBrowser 显示；
+    /// 窗口标题按 ND2 口径带上文件名（ccnotepad.cpp:1943-1950）。主题切换/文档内容变化时会重刷。
+    /// </summary>
     private void UpdateMarkdownPreview()
     {
+        if (_mdPreviewWin == null) return;
         var editor = GetCurrentEditor();
-        if (editor == null) return;
+        if (editor == null)
+        {
+            _mdPreviewWin.ShowHtml("<html><body></body></html>", string.Empty);
+            return;
+        }
 
         var content = editor.GetContent();
-        MarkdownText.Text = MarkdownService.RenderToPlainText(content);
+        bool dark = ThemeService.IsDark;
+        // 标题带文件名（ND2 getFilePathProperty → shortName，ccnotepad.cpp:1937-1945）
+        var shortName = _currentDocument == null || _currentDocument.FilePath.Length == 0
+            ? string.Empty
+            : Path.GetFileName(_currentDocument.FilePath);
+        _mdPreviewWin.ShowHtml(MarkdownService.RenderToHtmlDocument(content, dark), shortName);
     }
 
     // ==================== 文件树 ====================
@@ -4216,7 +4500,10 @@ public partial class MainWindow : Window
         StatusChars.Text = $"字符: {editor.TextLength}";
         StatusLines.Text = $"行数: {editor.LineCount}";
         StatusZoom.Text = $"缩放率: {100 + editor.ZoomLevel * 10}%";
-        StatusEol.Text = editor.EolName;
+        // 行尾组合框同步（ND2 setCurrentIndex 随文档走；防回环标志见 OnStatusEolChanged）
+        _syncingEolCombo = true;
+        StatusEol.SelectedItem = editor.EolName;
+        _syncingEolCombo = false;
 
         if (_currentDocument != null)
         {
@@ -4236,7 +4523,7 @@ public partial class MainWindow : Window
         }
 
         // Markdown 文件实时预览
-        if (MarkdownPanel.Visibility == Visibility.Visible && _currentDocument != null)
+        if (_mdPreviewWin != null && _currentDocument != null)
         {
             var ext = Path.GetExtension(_currentDocument.FilePath).ToLowerInvariant();
             if (ext is ".md" or ".markdown")
@@ -4358,7 +4645,12 @@ public partial class MainWindow : Window
         }), DispatcherPriority.Background);
     }
 
-    /// <summary>标签右键菜单（DragUndockHeader 只发事件，不会自己弹菜单）</summary>
+    /// <summary>
+    /// 标签右键菜单（ND2 tabRightClickMenu，ccnotepad.cpp:2450-2540；DragUndockHeader 只发事件不弹菜单）。
+    /// 全套：关闭族（当前/其他/左边/右边/全部）、文件操作族（重命名/另存为/新窗口打开/定位到路径/在目录开 CMD）、
+    /// 重开模式（文本/二进制）、对比槽位（选为左/右对比文件）、布局族（浮动/停靠/拆组）。
+    /// 所有动作都作用于「被右键的那个标签」，不受当前活动标签影响。
+    /// </summary>
     /// <param name="sender">标签头 DragUndockHeader，其 DataContext 是右键命中的 View</param>
     /// <param name="e">VS 提供的上下文菜单位置；弹出时要按屏幕坐标摆放</param>
     private void OnTabHeaderContextMenu(object? sender, DragUndockHeaderContextMenuEventArgs e)
@@ -4384,17 +4676,40 @@ public partial class MainWindow : Window
             menu.Items.Add(entry);
         }
 
-        // 关闭族：单个 / 其他 / 全部
+        // 关闭族：当前 / 其他 / 左边 / 右边 / 全部（按被右键标签的位置判定左右）
         Add("关闭", () => CloseTab(item));
-        Add("关闭其他标签页", () =>
-        {
-            foreach (var doc in _documents.ToList())
-            {
-                if (!ReferenceEquals(doc, item.Document)) CloseTab(_documentItems[doc]);
-            }
-        });
+        Add("关闭其他标签页", () => CloseOthersFor(item));
+        Add("关闭左边所有标签页", () => CloseSiblingsFor(item, leftSide: true));
+        Add("关闭右边所有标签页", () => CloseSiblingsFor(item, leftSide: false));
         Add("关闭全部标签页", CloseAllFiles);
         menu.Items.Add(new Separator());
+
+        // 文件操作族
+        Add("重命名当前文件…", () => RenameFileFor(item));
+        Add("当前文件另存为…", () => SaveAsFor(item));
+        Add("在新窗口中打开", () => OpenInNewWindowFor(item));
+        Add("定位到文件路径", () => ShowInExplorerFor(item));
+        Add("在文件目录打开 CMD", () => OpenCmdFor(item));
+        menu.Items.Add(new Separator());
+
+        // 重新打开模式（ND2 Reload With Text Mode / Hex Mode）
+        Add("重新以文本模式打开", () =>
+        {
+            SelectDocument(item.Document);
+            OnReopenAsText(this, new RoutedEventArgs());
+        });
+        Add("重新以二进制模式打开", () =>
+        {
+            SelectDocument(item.Document);
+            OnReopenAsHex(this, new RoutedEventArgs());
+        });
+        menu.Items.Add(new Separator());
+
+        // 对比槽位（ND2 选为左边/右边对比文件）
+        Add("选为左边对比文件", () => UseAsCompareSide(item, left: true));
+        Add("选为右边对比文件", () => UseAsCompareSide(item, left: false));
+        menu.Items.Add(new Separator());
+
         // 布局族：浮动/停靠/拆组（右键菜单点谁就作用于谁，不受当前活动标签限制）
         Add("浮动为独立窗口", () => FloatItem(item));
         Add("停靠回主窗口", () => DockItem(item));
@@ -4403,6 +4718,162 @@ public partial class MainWindow : Window
 
         menu.IsOpen = true;
         e.Handled = true;   // 告诉停靠库菜单已弹出，别再走默认处理
+    }
+
+    /// <summary>关闭除指定标签外的其他所有标签（每个都走完整保存确认）。</summary>
+    /// <param name="keep">要保留的标签</param>
+    private void CloseOthersFor(DocumentLayoutItem keep)
+    {
+        foreach (var doc in _documents.ToList())
+        {
+            var it = _documentItems[doc];
+            if (!ReferenceEquals(it, keep)) CloseTab(it);
+        }
+    }
+
+    /// <summary>关闭指定标签同组里位于它左侧或右侧的全部标签（按实际标签顺序）。</summary>
+    /// <param name="anchor">作为分界的标签</param>
+    /// <param name="leftSide">true 关左边的，false 关右边的</param>
+    private void CloseSiblingsFor(DocumentLayoutItem anchor, bool leftSide)
+    {
+        if (!_itemViews.TryGetValue(anchor, out var anchorView)) return;
+        if (anchorView.Parent is not DocumentGroup group) return;
+
+        var siblings = group.Children.OfType<View>().ToList();
+        int idx = siblings.IndexOf(anchorView);
+        if (idx < 0) return;
+
+        if (leftSide)
+        {
+            // 倒序关闭，避免中途索引漂移
+            for (int i = idx - 1; i >= 0; i--)
+                if (_viewItems.TryGetValue(siblings[i], out var it)) CloseTab(it);
+        }
+        else
+        {
+            for (int i = siblings.Count - 1; i > idx; i--)
+                if (_viewItems.TryGetValue(siblings[i], out var it)) CloseTab(it);
+        }
+    }
+
+    /// <summary>重命名该标签对应的磁盘文件（未落盘的新建文档只提示）。</summary>
+    /// <param name="item">要重命名的标签</param>
+    private void RenameFileFor(DocumentLayoutItem item)
+    {
+        var doc = item.Document;
+        if (string.IsNullOrEmpty(doc.FilePath) || !File.Exists(doc.FilePath))
+        {
+            StatusBarMessage("尚未保存到磁盘的文档无法重命名，请先用「另存为」");
+            return;
+        }
+        var oldPath = doc.FilePath;
+        var dir = Path.GetDirectoryName(oldPath) ?? string.Empty;
+        var newName = Controls.Prompt.ShowInputDialog(this, "重命名文件", "输入新的文件名（不含目录）：", Path.GetFileName(oldPath));
+        if (string.IsNullOrWhiteSpace(newName)) return;
+        newName = newName.Trim();
+        if (newName.Equals(Path.GetFileName(oldPath), StringComparison.Ordinal)) return;
+        if (newName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            MessageBox.Show(this, "文件名包含非法字符。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        string newPath = Path.Combine(dir, newName);
+        if (File.Exists(newPath))
+        {
+            MessageBox.Show(this, "目标文件已存在：" + newPath, "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        try
+        {
+            File.Move(oldPath, newPath);
+            UnwatchFile(oldPath);
+            doc.FilePath = newPath;
+            doc.DisplayName = newName;
+            if (_itemEditors.TryGetValue(item, out var editor))
+            {
+                editor.SetLexerForFile(newPath);
+                editor.ApplyTheme();
+                UpdateStatusBar(editor);
+            }
+            UpdateTabHeader(doc);
+            WatchFile(newPath);
+            AddRecentFile(newPath);
+            StatusBarMessage($"已重命名为：{newName}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"重命名失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    /// <summary>对指定标签执行「另存为」（先切为活动标签，复用 SaveAs 的对话框与路径迁移逻辑）。</summary>
+    /// <param name="item">要另存的标签</param>
+    private void SaveAsFor(DocumentLayoutItem item)
+    {
+        SelectDocument(item.Document);
+        SaveAs();
+    }
+
+    /// <summary>在新窗口中打开该文件（跳过会话恢复，不影响原窗口的会话设置）。</summary>
+    /// <param name="item">右键命中的标签</param>
+    private void OpenInNewWindowFor(DocumentLayoutItem item)
+    {
+        var path = item.Document.FilePath;
+        if (string.IsNullOrEmpty(path))
+        {
+            StatusBarMessage("尚未保存到磁盘的文档无法在新窗口中打开");
+            return;
+        }
+        var win = new MainWindow(path) { Owner = null };
+        win.Show();
+    }
+
+    /// <summary>在资源管理器中定位该文件；无路径时退回打开所在目录。</summary>
+    /// <param name="item">右键命中的标签</param>
+    private void ShowInExplorerFor(DocumentLayoutItem item)
+    {
+        var path = item.Document.FilePath;
+        if (string.IsNullOrEmpty(path)) { StatusBarMessage("尚未保存到磁盘的文档没有文件路径"); return; }
+        try
+        {
+            if (File.Exists(path))
+                System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{path}\"");
+            else
+                OpenCurrentFileFolder();
+        }
+        catch (Exception ex)
+        {
+            StatusBarMessage("定位失败：" + ex.Message);
+        }
+    }
+
+    /// <summary>在指定标签文件所在目录开 cmd。</summary>
+    /// <param name="item">右键命中的标签</param>
+    private void OpenCmdFor(DocumentLayoutItem item)
+    {
+        var prev = _currentDocument;
+        _currentDocument = item.Document;
+        try { OpenCmdInCurrentDir(); }
+        finally { _currentDocument = prev; }
+    }
+
+    /// <summary>把该标签对应的文件放进对比窗口的左侧或右侧槽位。</summary>
+    /// <param name="item">右键命中的标签</param>
+    /// <param name="left">true 放左槽，false 放右槽</param>
+    private void UseAsCompareSide(DocumentLayoutItem item, bool left)
+    {
+        var path = item.Document.FilePath;
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        {
+            StatusBarMessage("只有已保存到磁盘的文件才能加入对比");
+            return;
+        }
+        var win = EnsureCompareWindow();
+        if (left) win.SetLeftFromFile(path);
+        else win.SetRightFromFile(path);
+        win.Show();
+        win.Activate();
+        StatusBarMessage($"已把 {Path.GetFileName(path)} 设为{(left ? "左" : "右")}侧对比文件");
     }
 
     /// <summary>菜单：把当前标签拖出主窗口，变成可自由移动的浮动窗口</summary>
@@ -4574,14 +5045,20 @@ public partial class MainWindow : Window
         {
             try { window.Close(); } catch { }
         }
+        // 主窗口退出时真正销毁查找窗口（ND2 关窗时 saveGeometry 并 close，析构里 delete pEditTemp）
+        _findWindow?.DisposeWindow();
+        _findWindow = null;
         SaveSettings();
     }
 
     /// <summary>把窗口几何、主题、面板可见性、最近文件、打开中的文件写回 SettingsService 并落盘</summary>
     private void SaveSettings()
     {
+        // 「在新窗口中打开」的次窗口不改写共享的会话/布局设置，避免把主窗口的会话覆盖掉
+        if (_skipSessionRestore) return;
+
         var s = SettingsService.Current;
-        s.Theme = ThemeService.CurrentTheme == ThemeService.ThemeMode.Dark ? "Dark" : "Light";
+        s.Theme = ThemeService.CurrentStyle.ToString();
 
         // 最大化状态下 Width/Left 是虚值，只记 Maximized 标志，不覆盖正常几何
         if (WindowState == WindowState.Maximized)
@@ -4598,8 +5075,11 @@ public partial class MainWindow : Window
         }
 
         s.ShowFileTree = FileTreePanel.Visibility == Visibility.Visible;
-        s.ShowMarkdown = MarkdownPanel.Visibility == Visibility.Visible;
+        if (FileTreePanel.Width >= 120 && FileTreePanel.Width <= 800) s.FileTreeWidth = FileTreePanel.Width;
+        s.ShowMarkdown = _mdPreviewWin != null;
         s.ShowBookmarkBar = BookmarkBarPanel.Visibility == Visibility.Visible;
+        s.ActiveFile = _currentDocument?.FilePath ?? string.Empty;
+        s.DockLayoutJson = SerializeDockLayout();
         s.RecentFiles = _recentFiles.ToList();
         // 会话恢复只记有磁盘路径的文档；未命名草稿不跨会话（避免恢复出一堆空标签）
         s.OpenFiles = _documents
@@ -4608,6 +5088,246 @@ public partial class MainWindow : Window
             .ToList();
 
         SettingsService.Save();
+    }
+
+    // ==================== P3：图标尺寸 / 停靠布局持久化 ====================
+
+    /// <summary>
+    /// 代码生成「视图 → 图标大小」子菜单（ND2 键 iconsize，0=24 / 1=36 / 2=48，默认 1）。
+    /// 三项互斥勾选：点击后写设置、重排工具栏图标尺寸，并立刻刷新勾选态。
+    /// </summary>
+    private void BuildIconSizeMenu()
+    {
+        if (IconSizeMenu == null) return;
+        IconSizeMenu.Items.Clear();
+        var labels = new[] { "小（24）", "中（36）", "大（48）" };
+        for (int i = 0; i < labels.Length; i++)
+        {
+            int level = i;
+            var item = new MenuItem { Header = labels[i], IsCheckable = true, IsChecked = SettingsService.Current.ToolbarIconSize == i };
+            item.Click += (_, _) => SetToolbarIconSize(level);
+            IconSizeMenu.Items.Add(item);
+        }
+    }
+
+    /// <summary>切换工具栏图标尺寸档位：写设置并立即应用（只回填菜单勾选，不重建菜单项，避免在点击回调里清空 Items）。</summary>
+    /// <param name="level">0=24、1=36、2=48（ND2 iconsize 档位）</param>
+    private void SetToolbarIconSize(int level)
+    {
+        SettingsService.Current.ToolbarIconSize = Math.Clamp(level, 0, 2);
+        SettingsService.Save();
+        ApplyToolbarIconSize();
+        if (IconSizeMenu != null)
+        {
+            for (int i = 0; i < IconSizeMenu.Items.Count; i++)
+                if (IconSizeMenu.Items[i] is MenuItem mi) mi.IsChecked = i == SettingsService.Current.ToolbarIconSize;
+        }
+        StatusBarMessage($"工具栏图标大小：{new[] { "小（24）", "中（36）", "大（48）" }[SettingsService.Current.ToolbarIconSize]}");
+    }
+
+    /// <summary>
+    /// 按当前档位调整工具栏图标像素与按钮格：源图是 16px PNG，这里按档位映射为 20/24/28 像素显示
+    /// （保持原图比例放大，不重采样素材），同时把承载图标的按钮格同步放大。
+    /// </summary>
+    private void ApplyToolbarIconSize()
+    {
+        if (MainToolBar == null) return;
+        int level = Math.Clamp(SettingsService.Current.ToolbarIconSize, 0, 2);
+        double iconPx = level switch { 0 => 20, 1 => 24, _ => 28 };
+        double buttonPx = iconPx + 8;
+
+        foreach (var image in FindVisualChildren<Image>(MainToolBar))
+        {
+            image.Width = iconPx;
+            image.Height = iconPx;
+        }
+        // 只放大「含 Image 子元素」的工具栏按钮；纯 Path/文字按钮维持原尺寸不动
+        foreach (var button in FindVisualChildren<Button>(MainToolBar))
+        {
+            if (FindVisualChildren<Image>(button).Any())
+            {
+                button.Width = buttonPx;
+                button.Height = buttonPx;
+            }
+        }
+    }
+
+    /// <summary>深度优先枚举可视树里的指定类型子元素（用于批量调工具栏图标尺寸）。</summary>
+    /// <typeparam name="T">要找的元素类型</typeparam>
+    /// <param name="root">遍历起点</param>
+    /// <returns>命中的全部子元素</returns>
+    private static IEnumerable<T> FindVisualChildren<T>(DependencyObject root) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) yield return match;
+            foreach (var nested in FindVisualChildren<T>(child)) yield return nested;
+        }
+    }
+
+    /// <summary>停靠布局快照里的一个标签组：名下文件顺序 + 是否主组 + 拆分方向 + 是否浮动。</summary>
+    public sealed class DockLayoutGroup
+    {
+        /// <summary>该组内的文档路径（按标签顺序；未命名草稿不记）</summary>
+        public List<string> Files { get; set; } = new();
+        /// <summary>是否是主标签组（主组恢复时不重建）</summary>
+        public bool IsPrimary { get; set; }
+        /// <summary>拆分方向（Horizontal=左右并排 / Vertical=上下），取最近 DockGroup 祖先的 Orientation</summary>
+        public string Orientation { get; set; } = "Horizontal";
+        /// <summary>该组是否在浮动窗口里</summary>
+        public bool Floating { get; set; }
+    }
+
+    /// <summary>停靠布局持久化快照（写进 AppSettings.DockLayoutJson）。</summary>
+    public sealed class DockLayoutSnapshot
+    {
+        /// <summary>按捕获顺序保存的标签组</summary>
+        public List<DockLayoutGroup> Groups { get; set; } = new();
+    }
+
+    /// <summary>把当前停靠布局（标签组成员/拆分方向/浮动）序列化成 JSON，供下次启动恢复。</summary>
+    private string SerializeDockLayout()
+    {
+        if (_windowProfile == null) return string.Empty;
+        try
+        {
+            var main = DockOperations.GetPrimaryDocumentGroup(_windowProfile);
+            var snapshot = new DockLayoutSnapshot();
+            foreach (var group in _windowProfile.FindAll<DocumentGroup>())
+            {
+                var paths = new List<string>();
+                bool floating = false;
+                foreach (var view in group.Children.OfType<View>())
+                {
+                    if (!_viewItems.TryGetValue(view, out var item)) continue;
+                    if (FloatSite.IsFloating(view)) floating = true;
+                    var path = item.Document.FilePath;
+                    if (!string.IsNullOrEmpty(path)) paths.Add(path);
+                }
+                if (paths.Count == 0) continue;
+                snapshot.Groups.Add(new DockLayoutGroup
+                {
+                    Files = paths,
+                    IsPrimary = ReferenceEquals(group, main),
+                    Floating = floating,
+                    Orientation = GroupOrientation(group),
+                });
+            }
+            return System.Text.Json.JsonSerializer.Serialize(snapshot);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>取标签组所在 DockGroup 的分组方向（找不到祖先时按 Horizontal 兜底）。</summary>
+    private static string GroupOrientation(DocumentGroup group)
+    {
+        ViewGroup? parent = group.Parent;
+        while (parent != null)
+        {
+            if (parent is DockGroup dock) return dock.Orientation.ToString();
+            parent = parent.Parent;
+        }
+        return "Horizontal";
+    }
+
+    /// <summary>
+    /// 启动恢复会话后重建停靠布局：先按快照拆分/归组标签，再按浮动标志弹出浮动窗，
+    /// 最后把上次活动文件（ND2 lati）选回活动标签。任何一步失败都静默跳过，不影响已打开的文件。
+    /// </summary>
+    private void RestoreSessionDockLayout()
+    {
+        if (_windowProfile == null) return;
+        try
+        {
+            var json = SettingsService.Current.DockLayoutJson;
+            if (!string.IsNullOrWhiteSpace(json))
+            {
+                var snapshot = System.Text.Json.JsonSerializer.Deserialize<DockLayoutSnapshot>(json);
+                var main = DockOperations.GetPrimaryDocumentGroup(_windowProfile);
+                if (snapshot != null && main != null)
+                {
+                    // 先处理非主组：按快照拆出新的标签组并把对应文件移进去
+                    foreach (var g in snapshot.Groups.Where(g => !g.IsPrimary && !g.Floating))
+                    {
+                        var views = g.Files.Select(FindViewByFilePath).Where(v => v != null).Cast<View>().ToList();
+                        if (views.Count == 0) continue;
+                        try
+                        {
+                            var orientation = string.Equals(g.Orientation, "Vertical", StringComparison.OrdinalIgnoreCase)
+                                ? Orientation.Vertical : Orientation.Horizontal;
+                            var newGroup = DockOperations.CreateDocumentGroup(main, orientation);
+                            foreach (var v in views)
+                            {
+                                if (v.Parent is DocumentGroup owner && !ReferenceEquals(owner, newGroup))
+                                    DockOperations.Dock(newGroup, v, DockDirection.Fill);
+                            }
+                        }
+                        catch { }
+                    }
+                    // 再处理浮动窗：把对应标签逐个浮出
+                    foreach (var g in snapshot.Groups.Where(g => g.Floating))
+                    {
+                        foreach (var path in g.Files)
+                        {
+                            var view = FindViewByFilePath(path);
+                            if (view == null || FloatSite.IsFloating(view)) continue;
+                            try { DockOperations.Float(view, _windowProfile); } catch { }
+                        }
+                    }
+                }
+            }
+
+            // 上次活动标签：文件还开着就选为活动标签
+            var activePath = SettingsService.Current.ActiveFile;
+            if (!string.IsNullOrEmpty(activePath))
+            {
+                var doc = _documents.FirstOrDefault(d => d.FilePath.Equals(activePath, StringComparison.OrdinalIgnoreCase));
+                if (doc != null) SelectDocument(doc);
+            }
+        }
+        catch
+        {
+            // 布局恢复失败不影响打开的文件
+        }
+    }
+
+    /// <summary>按磁盘路径找已打开文档对应的停靠 View（找不到返回 null）。</summary>
+    /// <param name="filePath">文档路径</param>
+    private View? FindViewByFilePath(string filePath)
+    {
+        var doc = _documents.FirstOrDefault(d => d.FilePath.Equals(filePath, StringComparison.OrdinalIgnoreCase));
+        if (doc == null) return null;
+        var tab = GetTab(doc);
+        return tab != null && _itemViews.TryGetValue(tab, out var view) ? view : null;
+    }
+
+    /// <summary>把设置窗口确定后的新设置应用到所有已打开编辑器和界面开关。</summary>
+    private void ApplySettingsToEditors()
+    {
+        var s = SettingsService.Current;
+        foreach (var editor in _itemEditors.Values)
+        {
+            editor.SetFont(s.FontFamily, s.FontSize);
+            editor.WordWrap = s.WordWrap;
+            editor.BlankShow = s.BlankShow;
+            editor.ShowIndentGuides = s.ShowIndentGuide;
+            editor.ApplyTabSettings();
+            editor.ApplyTheme();
+        }
+        MenuWordWrap.IsChecked = s.WordWrap;
+        MenuIndentGuide.IsChecked = s.ShowIndentGuide;
+        MainToolBar.Visibility = s.ShowToolBar ? Visibility.Visible : Visibility.Collapsed;
+        MenuShowToolBar.IsChecked = s.ShowToolBar;
+        EditorControl.HighlightWebAddr = s.ShowWebAddr;
+        MenuShowWebAddr.IsChecked = s.ShowWebAddr;
+        ApplyToolbarIconSize();
+        SyncBlankShowStatus();
+        UpdateMarkdownPreview();
     }
 
     // ==================== 自动更新 ====================
@@ -4693,4 +5413,136 @@ public partial class MainWindow : Window
         /// <param name="parameter">绑定传入的参数，未使用</param>
         public void Execute(object? parameter) => _execute();
     }
+
+    // ==================== IFindWindowHost：FindWindow 对主窗口的依赖（ND2 FindWin 对 CCNotePad / editTabWidget） ====================
+
+    /// <summary>当前活动编辑器（ND2 m_editTabWidget-&gt;currentWidget()）</summary>
+    public EditorControl? CurrentFindEditor => GetCurrentEditor();
+
+    /// <summary>全部打开文档（按标签顺序，ND2 遍历 editTabWidget）</summary>
+    public IReadOnlyList<(Document Doc, EditorControl Editor)> FindDocuments
+    {
+        get
+        {
+            var list = new List<(Document, EditorControl)>();
+            foreach (var doc in _documents)
+            {
+                var editor = GetEditor(doc);
+                if (editor != null) list.Add((doc, editor));
+            }
+            return list;
+        }
+    }
+
+    /// <summary>当前文档在 <see cref="FindDocuments"/> 里的下标（没有则 -1）</summary>
+    public int CurrentFindDocumentIndex => _currentDocument == null ? -1 : _documents.IndexOf(_currentDocument);
+
+    /// <summary>当前文档的磁盘路径（ND2 编辑器的 filePath property）</summary>
+    public string CurrentFindDocumentPath => _currentDocument?.FilePath ?? string.Empty;
+
+    /// <summary>当前标记色槽 1..5（ND2 CCNotePad::s_curMarkColorId，indicator = 20 + slot）</summary>
+    public int CurrentMarkSlot => Math.Clamp(SettingsService.Current.MarkColorSlot, 1, EditorControl.MarkColorCount);
+
+    /// <summary>显示查找结果停靠窗（ND2 sign_findAllInOpenDoc → slot_showfindAllInOpenDocResult）</summary>
+    public void ShowFindResult(IReadOnlyList<FindRecords> records, int hits, string whatFind)
+    {
+        SearchResultsPanel.ShowResults(records, hits, whatFind);
+        SearchResultsPanel.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>清空查找结果（ND2 sign_clearResult → slot_clearFindResult）</summary>
+    public void ClearFindResult()
+    {
+        SearchResultsPanel.ClearResults();
+        SearchResultsPanel.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>按词面清掉某词的标记（ND2 clearHighlightWord，ccnotepad.cpp:7204）</summary>
+    public void ClearHighlightWord(string word)
+    {
+        GetCurrentEditor()?.ClearMarkRecord(word);
+    }
+
+    /// <summary>清除全部标记色（ND2 slot_clearMark，ccnotepad.cpp:7186）</summary>
+    void IFindWindowHost.ClearAllMarks() => ClearAllMarks();
+
+    /// <summary>目录替换写盘并刷新同名标签页（ND2 sign_replaceSaveFile → slot_saveFile）</summary>
+    public void SaveReplacedFile(string filePath, string content, int codePage, bool bom)
+    {
+        try
+        {
+            // 按文件原编码写盘（ND2 saveFile 的写回口径）
+            EncodingService.WriteFile(filePath, content, codePage, bom);
+
+            // 已打开的标签页同步刷新（未修改的才刷新，避免覆盖用户未保存改动）
+            var doc = _documents.FirstOrDefault(d => string.Equals(d.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
+            if (doc != null)
+            {
+                var editor = GetEditor(doc);
+                if (editor != null && !doc.IsDirty)
+                {
+                    ReloadFromDiskQuietly(doc, editor);
+                }
+            }
+        }
+        catch
+        {
+            // 写盘失败保留原样，由调用方状态栏提示
+        }
+    }
+
+    /// <summary>取上次打开的目录（ND2 s_lastOpenDirPath）</summary>
+    public string GetLastOpenDir() => SettingsService.Current.LastOpenDir;
+
+    /// <summary>记住上次打开的目录</summary>
+    public void SetLastOpenDir(string dir)
+    {
+        SettingsService.Current.LastOpenDir = dir;
+        SettingsService.Save();
+    }
+
+    /// <summary>创建一个离屏查找用编辑器（ND2 ScintillaEditView::createEditForSearch，scintillaeditview.cpp:242）</summary>
+    public EditorControl CreateSearchEditor() => new();
+
+    /// <summary>释放离屏查找用编辑器</summary>
+    public void ReleaseSearchEditor(EditorControl editor) => editor.Dispose();
+
+    // ==================== 查找结果面板回调（ND2 on_findResultlineDoubleClick，ccnotepad.cpp:7503） ====================
+
+    /// <summary>
+    /// 双击查找结果的一条命中：按文件路径找已开标签，找不到就打开文件，然后选中命中区间。
+    /// </summary>
+    /// <param name="filePath">命中所在文件路径</param>
+    /// <param name="pos">命中起点（文档字符位置）</param>
+    /// <param name="end">命中终点（文档字符位置）</param>
+    private void OnFindResultLineDoubleClicked(string filePath, int pos, int end)
+    {
+        Document? doc = _documents.FirstOrDefault(d => string.Equals(d.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
+        if (doc == null)
+        {
+            if (filePath.Length > 0 && File.Exists(filePath))
+            {
+                OpenFile(filePath);
+                doc = _currentDocument;
+            }
+        }
+        else
+        {
+            SelectDocument(doc);
+        }
+
+        if (doc == null) return;
+        var editor = GetEditor(doc);
+        if (editor == null) return;
+        editor.SetSel(pos, end);
+        editor.FocusEditor();
+    }
+
+    /// <summary>查找结果面板标题栏 ✕：收起面板</summary>
+    private void OnFindResultsCloseRequested()
+    {
+        SearchResultsPanel.Visibility = Visibility.Collapsed;
+        GetCurrentEditor()?.FocusEditor();
+    }
+
 }

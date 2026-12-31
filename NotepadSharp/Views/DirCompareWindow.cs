@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -43,6 +43,10 @@ public sealed class DirCompareWindow : Window
     private readonly List<DirEntry> _entries = new();
     /// <summary>后台扫描的取消令牌源；点「停止」或关窗口时置为取消。null 表示当前没有在跑的对比</summary>
     private CancellationTokenSource? _cts;
+    /// <summary>按文件名查找小窗（ND2 DirFindFile 单例；首次呼出创建）</summary>
+    private DirFindFileWindow? _dirFindFileWin;
+    /// <summary>按文件名查找的当前游标（在当前可见行列表里的下标）</summary>
+    private int _dirFindCursor = -1;
 
     /// <summary>只在单侧存在的文件被双击时，用主窗口编辑器打开它（由 MainWindow 注入）</summary>
     /// <remarks>宿主没赋值时保持 null，此时双击静默无响应。</remarks>
@@ -136,6 +140,8 @@ public sealed class DirCompareWindow : Window
         row2.Children.Add(TextButton("停止", () => _cts?.Cancel()));
         row2.Children.Add(TextButton("交换左右", Swap));
         row2.Children.Add(TextButton("打开选中", OpenSelected));
+        // 按文件名查找（ND2 DirFindFile：在左/右侧文件列表里按名字找上一个/下一个）
+        row2.Children.Add(TextButton("按文件名查找…", ShowDirFindFile));
         _onlyDiff.Margin = new Thickness(12, 0, 0, 0);
         _onlyDiff.VerticalAlignment = System.Windows.VerticalAlignment.Center;
         _onlyDiff.Foreground = Application.Current.Resources["TextBrush"] as Brush;
@@ -148,6 +154,59 @@ public sealed class DirCompareWindow : Window
         _status.Margin = new Thickness(0, 6, 0, 0);
         AutomationProperties.SetAutomationId(_status, "DirStatus");
         return panel;
+    }
+
+    /// <summary>
+    /// 呼出「按文件名查找」小窗（ND2 DirFindFile）：首次创建并接上查找回调，之后再次调用只激活。
+    /// </summary>
+    private void ShowDirFindFile()
+    {
+        if (_dirFindFileWin == null)
+        {
+            _dirFindFileWin = new DirFindFileWindow(0) { Owner = this };
+            _dirFindFileWin.FindRequested += SlotFindFile;
+        }
+        _dirFindFileWin.Show();
+        _dirFindFileWin.Activate();
+    }
+
+    /// <summary>
+    /// 按文件名查找回调（ND2 DirFindFile::signFindFile → 目录对比窗口的按名定位）：
+    /// 在结果表当前可见项里，按「文件名包含」找上一个/下一个并选中。
+    /// </summary>
+    /// <param name="dire">0=左侧 1=右侧（决定匹配的是哪一侧的文件名）</param>
+    /// <param name="prevOrNext">0=上一个 1=下一个</param>
+    /// <param name="fileName">要查的文件名片段（已 trim）</param>
+    /// <param name="caseSensitive">是否区分大小写</param>
+    private void SlotFindFile(int dire, int prevOrNext, string fileName, bool caseSensitive)
+    {
+        if (fileName.Length == 0) return;
+
+        // 只在当前可见列表里找（「只显示差异」开着时就是筛过的那些）
+        var items = _list.Items.Cast<object>().OfType<DirEntry>().ToList();
+        if (items.Count == 0) return;
+
+        var cmp = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        bool Matches(DirEntry e)
+        {
+            string name = dire == 0
+                ? System.IO.Path.GetFileName(e.LeftPath ?? e.RightPath ?? string.Empty)
+                : System.IO.Path.GetFileName(e.RightPath ?? e.LeftPath ?? string.Empty);
+            return name.IndexOf(fileName, cmp) >= 0;
+        }
+
+        // 上一个/下一个：在当前游标基础上循环推进，直到找到或走完一圈
+        int start = _dirFindCursor;
+        int step = prevOrNext == 1 ? 1 : -1;
+        for (int k = 1; k <= items.Count; k++)
+        {
+            int idx = ((start + step * k) % items.Count + items.Count) % items.Count;
+            if (!Matches(items[idx])) continue;
+            _dirFindCursor = idx;
+            _list.SelectedItem = items[idx];
+            _list.ScrollIntoView(items[idx]);
+            return;
+        }
     }
 
     /// <summary>

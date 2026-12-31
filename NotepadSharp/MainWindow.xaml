@@ -6,6 +6,8 @@
         xmlns:local="clr-namespace:NotepadSharp.Controls"
         xmlns:models="clr-namespace:NotepadSharp.Models"
         xmlns:conv="clr-namespace:NotepadSharp.Converters"
+        xmlns:wfi="clr-namespace:System.Windows.Forms.Integration;assembly=WindowsFormsIntegration"
+        xmlns:wf="clr-namespace:System.Windows.Forms;assembly=System.Windows.Forms"
         mc:Ignorable="d"
         Title="NotepadSharp" Height="720" Width="1200"
         WindowStartupLocation="CenterScreen"
@@ -164,20 +166,20 @@
         <Menu DockPanel.Dock="Top" Background="{DynamicResource PanelBackground}"
               Foreground="{DynamicResource TextBrush}">
             <MenuItem Header="文件(_F)">
-                <MenuItem Header="新建" Command="{Binding NewFileCommand}" InputGestureText="Ctrl+N"/>
+                <MenuItem Header="新建" Command="{Binding NewFileCommand}" InputGestureText="Ctrl+T"/>
                 <MenuItem Header="打开..." Command="{Binding OpenFileCommand}" InputGestureText="Ctrl+O"/>
                 <Separator/>
                 <MenuItem Header="保存" Command="{Binding SaveFileCommand}" InputGestureText="Ctrl+S"/>
-                <MenuItem Header="另存为..." Command="{Binding SaveAsCommand}" InputGestureText="Ctrl+Shift+S"/>
+                <MenuItem Header="另存为..." Command="{Binding SaveAsCommand}" InputGestureText="Ctrl+Alt+S"/>
                 <MenuItem Header="全部保存" Command="{Binding SaveAllCommand}"/>
                 <Separator/>
                 <MenuItem Header="关闭当前文件" Command="{Binding CloseFileCommand}" InputGestureText="Ctrl+W"/>
-                <MenuItem Header="关闭全部文件" Command="{Binding CloseAllCommand}"/>
+                <MenuItem Header="关闭全部文件" Command="{Binding CloseAllCommand}" InputGestureText="Ctrl+Shift+W"/>
                 <MenuItem Header="锁定 / 解锁标签" Command="{Binding ToggleTabLockCommand}" InputGestureText="Ctrl+Alt+T"/>
                 <Separator/>
                 <MenuItem Header="最近文件" x:Name="RecentFilesMenu"/>
                 <Separator/>
-                <MenuItem Header="退出" Command="{Binding ExitCommand}"/>
+                <MenuItem Header="退出" Command="{Binding ExitCommand}" InputGestureText="Ctrl+Q"/>
             </MenuItem>
 
             <MenuItem Header="编辑(_E)">
@@ -194,10 +196,14 @@
                 <MenuItem Header="添加/删除当行注释" Command="{Binding LineCommentCommand}" InputGestureText="Ctrl+Q"/>
                 <MenuItem Header="区块注释" Command="{Binding AddBlockCommentCommand}" InputGestureText="Ctrl+K"/>
                 <MenuItem Header="清除区块注释" Command="{Binding DelBlockCommentCommand}" InputGestureText="Ctrl+Shift+K"/>
+                <Separator/>
+                <!-- ND2 的行操作/空白字符/大小写转换三个子菜单都挂在编辑下（ccnotepad.ui menuEdit:114-185） -->
+                <MenuItem Header="格式(_A)" x:Name="FormatMenu"/>
             </MenuItem>
 
             <MenuItem Header="查找(_S)">
-                <MenuItem Header="查找 / 替换..." Command="{Binding FindCommand}" InputGestureText="Ctrl+F"/>
+                <MenuItem Header="查找..." Command="{Binding FindCommand}" InputGestureText="Ctrl+F"/>
+                <MenuItem Header="替换..." Click="OnShowReplace" InputGestureText="Ctrl+H"/>
                 <Separator/>
                 <MenuItem Header="查找下一个" Command="{Binding FindNextCommand}" InputGestureText="F3"/>
                 <MenuItem Header="查找上一个" Command="{Binding FindPreviousCommand}" InputGestureText="F4 / Shift+F3"/>
@@ -205,7 +211,8 @@
                 <Separator/>
                 <MenuItem Header="在当前文件中查找" Click="OnFindAllInCurrentDoc" InputGestureText="Ctrl+Alt+F"/>
                 <MenuItem Header="查找所有打开文件" Click="OnFindAllInOpenedFiles" InputGestureText="Ctrl+Alt+Shift+F"/>
-                <MenuItem Header="在目录查找" Click="OnShowDirFind" InputGestureText="Ctrl+Shift+A"/>
+                <MenuItem Header="在目录查找" Click="OnShowDirFind" InputGestureText="Ctrl+Shift+D"/>
+                <MenuItem Header="标记" Click="OnShowMark"/>
                 <Separator/>
                 <MenuItem Header="高亮单词（F8)" Click="OnWordHighlight"/>
                 <MenuItem Header="取消所有高亮（F7)" Click="OnClearAllHighlight"/>
@@ -233,8 +240,6 @@
                 <MenuItem Header="标记颜色(_C)" x:Name="MarkColorMenu"/>
             </MenuItem>
 
-            <MenuItem Header="格式(_A)" x:Name="FormatMenu"/>
-
             <MenuItem Header="视图(_V)">
                 <!-- 这一段照 ND2 视图菜单（ccnotepad.ui:211-238）：显示符号(三态互锁) → 自动换行 → 文件列表窗口 → 显示工具栏 → 显示网站；
                      「显示缩进参考线」ND2 只在工具栏上放按钮，这里多给一个菜单入口（刻意偏离，好让开关不依赖工具栏可见） -->
@@ -248,6 +253,7 @@
                 <MenuItem Header="文件列表窗口" IsCheckable="True" x:Name="MenuFileListView" Command="{Binding ToggleFileTreeCommand}"/>
                 <MenuItem Header="显示工具栏" IsCheckable="True" x:Name="MenuShowToolBar" Command="{Binding ToggleToolBarCommand}"/>
                 <MenuItem Header="显示网站（不推荐开启）" IsCheckable="True" x:Name="MenuShowWebAddr" Command="{Binding ToggleWebAddrCommand}"/>
+                <MenuItem Header="图标大小" x:Name="IconSizeMenu"/>
                 <Separator/>
                 <MenuItem Header="折叠所有" Command="{Binding CollapseAllCommand}"/>
                 <MenuItem Header="展开所有" Command="{Binding ExpandAllCommand}"/>
@@ -257,7 +263,6 @@
                 <MenuItem Header="重置字号" Command="{Binding ZoomResetCommand}" InputGestureText="Ctrl+0"/>
                 <Separator/>
                 <MenuItem Header="书签列表" Command="{Binding ToggleBookmarkBarCommand}"/>
-                <MenuItem Header="Markdown 预览" Command="{Binding ToggleMarkdownCommand}"/>
                 <Separator/>
                 <MenuItem Header="浮动当前标签" Click="OnFloatCurrentTab"/>
                 <MenuItem Header="停靠当前标签" Click="OnDockCurrentTab"/>
@@ -277,37 +282,33 @@
                 <MenuItem Header="增加 BOM" x:Name="MenuBom" Click="OnToggleBom"/>
                 <MenuItem Header="只读模式" IsCheckable="True" x:Name="MenuReadOnly" Click="OnToggleReadOnly"/>
                 <Separator/>
+                <MenuItem Header="十六进制跳转到地址…" Click="OnHexGoto"/>
                 <MenuItem Header="以十六进制视图重新打开" Click="OnReopenAsHex"/>
                 <MenuItem Header="以文本方式重新打开" Click="OnReopenAsText"/>
             </MenuItem>
 
-            <MenuItem Header="语法(_Y)" x:Name="LanguageMenu"/>
+            <MenuItem Header="语法(_L)" x:Name="LanguageMenu"/>
 
-            <MenuItem Header="设置(_T)">
-                <MenuItem Header="亮色主题" Command="{Binding LightThemeCommand}"/>
-                <MenuItem Header="暗色主题" Command="{Binding DarkThemeCommand}"/>
+            <MenuItem Header="设置">
+                <MenuItem x:Name="MenuThemeStyle" Header="主题样式(_S)"/>
                 <Separator/>
                 <!-- ND2 的 Tab 设置藏在 选项 → 文本和字体 里（texteditsetwin.ui），这里拉平一层 -->
                 <MenuItem Header="Tab 设置…" Click="OnTabSettings"/>
+                <MenuItem Header="选项…" Click="OnOpenOptions"/>
                 <Separator/>
                 <MenuItem Header="打开设置目录" Command="{Binding OpenSettingsFolderCommand}"/>
             </MenuItem>
 
-            <MenuItem Header="列与宏(_L)">
-                <MenuItem Header="列编辑（多行插入）…" Click="OnColumnEdit"/>
+            <MenuItem Header="列与宏">
+                <MenuItem Header="列编辑（多行插入）…" Click="OnColumnEdit" InputGestureText="Alt+X"/>
                 <MenuItem Header="选中行行首插入序号" Click="OnInsertLineNumbers"/>
                 <Separator/>
                 <MenuItem Header="提示：先按住 Alt 拖动框选一列，再执行列编辑" IsEnabled="False"/>
             </MenuItem>
 
-            <MenuItem Header="对比(_C)">
-                <MenuItem Header="文件对比…" Click="OnCompareFiles" InputGestureText="Ctrl+Shift+R"/>
-                <MenuItem Header="与磁盘版本对比当前文件" Click="OnCompareWithDisk"/>
-                <MenuItem Header="目录对比…" Click="OnDirCompare"/>
-                <MenuItem Header="用外部工具对比（WinMerge）…" Click="OnCompareWithExternalTool"/>
-            </MenuItem>
-
             <MenuItem Header="工具(_O)">
+                <!-- ND2 的 Markdown 预览入口挂在工具菜单（最新 master：menuTools->addAction(tr("Markdown Preview"))） -->
+                <MenuItem Header="Markdown 预览" Command="{Binding ToggleMarkdownCommand}"/>
                 <MenuItem Header="显示/隐藏 文件列表" Command="{Binding ToggleFileTreeCommand}"/>
                 <Separator/>
                 <MenuItem Header="全部标记书签" Command="{Binding MarkAllCommand}"/>
@@ -319,6 +320,10 @@
                 <Separator/>
                 <MenuItem Header="插入日期时间" Command="{Binding InsertDateCommand}"/>
                 <MenuItem Header="字数统计" Command="{Binding StatsCommand}"/>
+                <MenuItem Header="Tailf 跟随文件" IsCheckable="True" Command="{Binding ToggleTailfCommand}"/>
+                <Separator/>
+                <MenuItem Header="目录批量重命名…" Click="OnBatchRename"/>
+                <MenuItem Header="目录批量转换编码…" Click="OnBatchEncodeConvert"/>
                 <Separator/>
                 <MenuItem Header="格式化 JSON" Command="{Binding FormatJsonCommand}"/>
                 <MenuItem Header="压缩 JSON" Command="{Binding MinifyJsonCommand}"/>
@@ -328,7 +333,25 @@
                 <MenuItem Header="计算哈希 (Md5/Sha)…" Click="OnShowHash" InputGestureText="Ctrl+Alt+H"/>
             </MenuItem>
 
-            <MenuItem Header="帮助(_H)">
+            <!-- ND2 的「插件」菜单（ccnotepad.ui menuPlugin，位置在工具与对比之间）：插件管理器
+                 扫描程序目录下 plugins 文件夹并列出全部插件（pluginmgr.cpp:1-45） -->
+            <MenuItem Header="插件">
+                <MenuItem Header="插件管理…" Click="OnPluginManager"/>
+            </MenuItem>
+
+            <MenuItem Header="对比(_C)">
+                <MenuItem Header="文件对比…" Click="OnCompareFiles" InputGestureText="Ctrl+Shift+R"/>
+                <MenuItem Header="与磁盘版本对比当前文件" Click="OnCompareWithDisk"/>
+                <MenuItem Header="目录对比…" Click="OnDirCompare"/>
+                <MenuItem Header="用外部工具对比（WinMerge）…" Click="OnCompareWithExternalTool"/>
+            </MenuItem>
+
+            <!-- ND2 的「反馈注册」菜单（v1.23 menuAbout = Feedback：捐赠 + BugFix；新版叫反馈注册，
+                 ccnotepad.ui:492-498；BugFix 实际就是打开关于框，ccnotepad.ui:2623-2630） -->
+            <MenuItem Header="反馈注册">
+                <MenuItem Header="捐赠…" Click="OnDonate"/>
+                <MenuItem Header="问题反馈…" Click="OnFeedback"/>
+                <Separator/>
                 <MenuItem Header="检查更新…" Click="OnCheckUpdate"/>
                 <MenuItem Header="关于 NotepadSharp" Command="{Binding AboutCommand}"/>
             </MenuItem>
@@ -344,7 +367,7 @@
             </Grid.ColumnDefinitions>
             <StackPanel Grid.Column="0" Orientation="Horizontal" Margin="6,3" VerticalAlignment="Center">
                 <!-- 文件组 -->
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding NewFileCommand}" ToolTip="新建 (Ctrl+N)">
+                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding NewFileCommand}" ToolTip="新建 (Ctrl+T)">
                     <Image Source="Resources/Icons/newFile.png" Width="16" Height="16"/>
                 </Button>
                 <Button Style="{DynamicResource ToolIconButton}" Command="{Binding OpenFileCommand}" ToolTip="打开 (Ctrl+O)">
@@ -355,6 +378,11 @@
                 </Button>
                 <Button Style="{DynamicResource ToolIconButton}" Command="{Binding SaveAllCommand}" ToolTip="全部保存">
                     <Image Source="Resources/Icons/saveAll.png" Width="16" Height="16"/>
+                </Button>
+                <!-- ND2 的「Cycle Auto Save」定时自动保存开关（ccnotepad.cpp:3080-3082 slot_autoSaveFile，
+                     3 分钟一轮、只存已修改且已落盘的文档；autosave.png 图标随参考资源一起带过来了） -->
+                <Button x:Name="AutoSaveButton" Style="{DynamicResource ToolIconButton}" Click="OnToggleAutoSave" ToolTip="定时自动保存（3 分钟周期）">
+                    <Image x:Name="AutoSaveIcon" Source="Resources/Icons/autosave.png" Width="16" Height="16" Opacity="0.45"/>
                 </Button>
                 <Border Style="{DynamicResource ToolSeparator}"/>
                 <Button Style="{DynamicResource ToolIconButton}" Command="{Binding CloseFileCommand}" ToolTip="关闭当前文件 (Ctrl+W)">
@@ -383,44 +411,33 @@
                 </Button>
                 <Border Style="{DynamicResource ToolSeparator}"/>
 
-                <!-- 查找组 -->
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding FindCommand}" ToolTip="查找 / 替换 (Ctrl+F)">
+                <!-- 查找 / 替换 / 标记组（ND2 工具栏顺序：查找 → 替换 → 标记 → 单词高亮(F8) → 清全部高亮(F7)，
+                     ccnotepad.cpp:3154-3166；书签/转到行在 ND2 只在菜单，不在工具栏） -->
+                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding FindCommand}" ToolTip="查找 (Ctrl+F)">
                     <Image Source="Resources/Icons/find.png" Width="16" Height="16"/>
                 </Button>
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding FindNextCommand}" ToolTip="查找下一个 (F3)">
-                    <Image Source="Resources/Icons/next.png" Width="16" Height="16"/>
+                <Button Style="{DynamicResource ToolIconButton}" Click="OnShowReplace" ToolTip="替换 (Ctrl+H)">
+                    <Image Source="Resources/Icons/findReplace.png" Width="16" Height="16"/>
                 </Button>
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding FindPreviousCommand}" ToolTip="查找上一个 (Shift+F3)">
-                    <Image Source="Resources/Icons/pre.png" Width="16" Height="16"/>
-                </Button>
-                <Border Style="{DynamicResource ToolSeparator}"/>
-
-                <!-- 书签 / 导航组 -->
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding ToggleBookmarkCommand}" ToolTip="设置/取消书签 (Ctrl+F2)">
+                <Button Style="{DynamicResource ToolIconButton}" Click="OnShowMark" ToolTip="标记（打开查找窗口标记页）">
                     <Image Source="Resources/Icons/mark.png" Width="16" Height="16"/>
                 </Button>
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding NextBookmarkCommand}" ToolTip="下一书签 (F2)">
-                    <Image Source="Resources/Icons/pre.png" Width="16" Height="16"/>
+                <Button Style="{DynamicResource ToolIconButton}" Click="OnWordHighlight" ToolTip="单词高亮 (F8)">
+                    <Image Source="Resources/Icons/sign.png" Width="16" Height="16"/>
                 </Button>
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding PreviousBookmarkCommand}" ToolTip="上一书签 (Shift+F2)">
-                    <Image Source="Resources/Icons/pre1.png" Width="16" Height="16"/>
-                </Button>
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding GoToLineCommand}" ToolTip="转到行 (Ctrl+G)">
-                    <Image Source="Resources/Icons/go.png" Width="16" Height="16"/>
-                </Button>
-                <!-- 位置回退/前进：ND2 的 tooltip 就是「上一页/位置」「下一页/位置」，
-                     同一对按钮在十六进制标签上走翻页、在文本标签上走位置回退（ccnotepad.cpp:7969-8040） -->
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding PrePosCommand}" ToolTip="上一页/位置">
-                    <Path Data="M 3,2 H 5 V 14 H 3 Z M 12,2 L 12,14 L 6,8 Z"
-                          Fill="{DynamicResource TextBrush}" Width="14" Height="14" Stretch="Uniform"/>
-                </Button>
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding NextPosCommand}" ToolTip="下一页/位置">
-                    <Path Data="M 4,2 L 4,14 L 10,8 Z M 11,2 H 13 V 14 H 11 Z"
-                          Fill="{DynamicResource TextBrush}" Width="14" Height="14" Stretch="Uniform"/>
+                <Button Style="{DynamicResource ToolIconButton}" Click="OnClearAllHighlight" ToolTip="清除全部高亮 (F7)">
+                    <Image Source="Resources/Icons/clearsign.png" Width="16" Height="16"/>
                 </Button>
                 <Border Style="{DynamicResource ToolSeparator}"/>
 
-                <!-- 视图组：工具栏这个空白按钮对应 ND2 的 m_allWhite，点的就是「显示所有」（ccnotepad.cpp:6760） -->
+                <!-- 缩放与视图组（ND2 顺序：放大 → 缩小 → 自动换行 → 显示空白 → 缩进参考线，ccnotepad.cpp:3167-3177） -->
+                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding ZoomInCommand}" ToolTip="放大字号 (Ctrl+=)">
+                    <Image Source="Resources/Icons/zoomIn.png" Width="16" Height="16"/>
+                </Button>
+                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding ZoomOutCommand}" ToolTip="缩小字号 (Ctrl+-)">
+                    <Image Source="Resources/Icons/zoomOut.png" Width="16" Height="16"/>
+                </Button>
+                <!-- 工具栏这个空白按钮对应 ND2 的 m_allWhite，点的就是「显示所有」（ccnotepad.cpp:6760） -->
                 <Button Style="{DynamicResource ToolIconButton}" Command="{Binding ToggleWordWrapCommand}" ToolTip="自动换行">
                     <Image Source="Resources/Icons/wrap.png" Width="16" Height="16"/>
                 </Button>
@@ -432,21 +449,28 @@
                 </Button>
                 <Border Style="{DynamicResource ToolSeparator}"/>
 
-                <!-- 面板组 -->
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding ToggleFileTreeCommand}" ToolTip="文件列表">
-                    <Image Source="Resources/Icons/fileBrowser.png" Width="16" Height="16"/>
+                <!-- 文件工具组（ND2 尾段顺序：tailf → 十六进制翻页 → 转码 → 批量重命名，ccnotepad.cpp:3178-3192） -->
+                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding ToggleTailfCommand}" ToolTip="Tailf 跟随文件">
+                    <Image Source="Resources/Icons/tailf.png" Width="16" Height="16"/>
                 </Button>
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding ToggleMarkdownCommand}" ToolTip="Markdown 预览">
-                    <Image Source="Resources/Icons/docList.png" Width="16" Height="16"/>
+                <!-- 位置回退/前进：ND2 的 tooltip 就是「上一页/位置」「下一页/位置」，
+                     同一对按钮在十六进制标签上走翻页、在文本标签上走位置回退（ccnotepad.cpp:7969-8040） -->
+                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding PrePosCommand}" ToolTip="上一页/位置">
+                    <Path Data="M 3,2 H 5 V 14 H 3 Z M 12,2 L 12,14 L 6,8 Z"
+                          Fill="{DynamicResource TextBrush}" Width="14" Height="14" Stretch="Uniform"/>
                 </Button>
-                <Border Style="{DynamicResource ToolSeparator}"/>
-
-                <!-- 缩放组 -->
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding ZoomInCommand}" ToolTip="放大字号 (Ctrl+=)">
-                    <Image Source="Resources/Icons/zoomIn.png" Width="16" Height="16"/>
+                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding NextPosCommand}" ToolTip="下一页/位置">
+                    <Path Data="M 4,2 L 4,14 L 10,8 Z M 11,2 H 13 V 14 H 11 Z"
+                          Fill="{DynamicResource TextBrush}" Width="14" Height="14" Stretch="Uniform"/>
                 </Button>
-                <Button Style="{DynamicResource ToolIconButton}" Command="{Binding ZoomOutCommand}" ToolTip="缩小字号 (Ctrl+-)">
-                    <Image Source="Resources/Icons/zoomOut.png" Width="16" Height="16"/>
+                <Button Style="{DynamicResource ToolIconButton}" Click="OnHexGoto" ToolTip="十六进制跳转到地址（Goto Hex Page）">
+                    <Image Source="Resources/Icons/goto.png" Width="16" Height="16"/>
+                </Button>
+                <Button Style="{DynamicResource ToolIconButton}" Click="OnBatchEncodeConvert" ToolTip="目录批量转换编码">
+                    <Image Source="Resources/Icons/transcode.png" Width="16" Height="16"/>
+                </Button>
+                <Button Style="{DynamicResource ToolIconButton}" Click="OnBatchRename" ToolTip="目录批量重命名">
+                    <Image Source="Resources/Icons/rename.png" Width="16" Height="16"/>
                 </Button>
                 <Border Style="{DynamicResource ToolSeparator}"/>
 
@@ -519,46 +543,9 @@
             </DockPanel>
         </Border>
 
-        <!-- ==================== 右侧 Markdown 预览 ==================== -->
-        <Border x:Name="MarkdownPanel" DockPanel.Dock="Right" Width="380" Visibility="Collapsed"
-                Background="{DynamicResource BackgroundBrush}"
-                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1,0,0,0">
-            <DockPanel>
-                <Border DockPanel.Dock="Top" Background="{DynamicResource PanelBackground}" Padding="8,6"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1">
-                    <TextBlock Text="Markdown 预览" FontWeight="Bold" Foreground="{DynamicResource TextBrush}"/>
-                </Border>
-                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12,8">
-                    <TextBlock x:Name="MarkdownText" TextWrapping="Wrap"
-                               Foreground="{DynamicResource TextBrush}"
-                               FontFamily="Microsoft YaHei UI" FontSize="13" LineHeight="22"/>
-                </ScrollViewer>
-            </DockPanel>
-        </Border>
-
-        <!-- ==================== 底部：查找面板 + 状态栏 ==================== -->
+        <!-- ==================== 底部：查找结果面板 + 状态栏 ==================== -->
         <StackPanel DockPanel.Dock="Bottom">
-            <local:FindReplacePanel x:Name="FindReplacePanel" Visibility="Collapsed"
-                                    FindNextRequested="OnFindNextRequested"
-                                    FindPreviousRequested="OnFindPreviousRequested"
-                                    CountRequested="OnCountRequested"
-                                    ReplaceRequested="OnReplaceRequested"
-                                    ReplaceAllRequested="OnReplaceAllRequested"
-                                    ReplaceAllInOpenedRequested="OnReplaceAllInOpenedRequested"
-                                    MarkRequested="OnMarkRequested"
-                                    ClearMarkRequested="OnClearMarkRequested"
-                                    ClearAllMarksRequested="OnClearAllMarkRequested"
-                                    CopyRegexResultRequested="OnCopyRegexResultRequested"
-                                    CloseRequested="OnFindCloseRequested"/>
-
-            <local:DirFindPanel x:Name="DirFindPanel" Visibility="Collapsed"
-                                JumpRequested="OnDirMatchJumpRequested"
-                                ReplaceCompleted="OnDirReplaceCompleted"
-                                CloseRequested="OnDirFindCloseRequested"/>
-
-            <local:SearchResultsPanel x:Name="SearchResultsPanel" Visibility="Collapsed"
-                                      JumpRequested="OnSearchHitJumpRequested"
-                                      CloseRequested="OnSearchResultsCloseRequested"/>
+            <local:SearchResultsPanel x:Name="SearchResultsPanel" Visibility="Collapsed"/>
 
             <Border Background="{DynamicResource PanelBackground}"
                     BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0">
@@ -574,7 +561,11 @@
                         <TextBlock x:Name="StatusLang" Text="语法: text" Style="{DynamicResource StatusBarTextStyle}"/>
                         <TextBlock x:Name="StatusLineCol" Text="行: 1 列: 1" Style="{DynamicResource StatusBarTextStyle}"/>
                         <TextBlock x:Name="StatusSel" Text="选中: 0" Style="{DynamicResource StatusBarTextStyle}"/>
-                        <TextBlock x:Name="StatusEol" Text="Unix(LF)" Style="{DynamicResource StatusBarTextStyle}"/>
+                        <!-- ND2 状态栏的行尾是可点击的 QComboBox（ccnotepad.cpp:1271-1276），选择即切换当前文档行尾 -->
+                        <ComboBox x:Name="StatusEol" Width="112" Height="20" FontSize="11"
+                                  Background="Transparent" BorderBrush="{DynamicResource BorderBrush}"
+                                  Foreground="{DynamicResource TextBrush}" VerticalContentAlignment="Center"
+                                  SelectionChanged="OnStatusEolChanged"/>
                         <TextBlock x:Name="StatusEncoding" Text="UTF8" Style="{DynamicResource StatusBarTextStyle}"/>
                     </StackPanel>
                 </DockPanel>
@@ -659,7 +650,7 @@
                             Background="{DynamicResource BackgroundBrush}"/>
 
             <TextBlock x:Name="EmptyStateText"
-                       Text="没有打开的文件&#x0a;&#x0a;Ctrl+N 新建　　Ctrl+O 打开"
+                       Text="没有打开的文件&#x0a;&#x0a;Ctrl+T 新建　　Ctrl+O 打开"
                        FontSize="16" TextAlignment="Center" LineHeight="30"
                        Foreground="{DynamicResource TextSecondaryBrush}"
                        HorizontalAlignment="Center" VerticalAlignment="Center"

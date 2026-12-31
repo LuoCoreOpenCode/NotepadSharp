@@ -42,6 +42,39 @@ public static class MarkdownService
     }
 
     /// <summary>
+    /// 把 Markdown 渲染成可直接喂给 WebBrowser 控件的完整 HTML 文档（含内联样式）。
+    /// 对应 ND2 的 mdrenderer 富文本预览：这里用 Markdig 产出 HTML 片段，再套一层带排版的
+    /// html/head/body（标题层级、代码块底色、表格边框、引用左线、任务列表清单），
+    /// 由 WPF 宿主里的 WinForms WebBrowser 渲染，达到「真渲染」而不是剥标签的纯文本。
+    /// </summary>
+    /// <param name="markdown">原始 Markdown 文本</param>
+    /// <param name="dark">true 用暗色配色，false 用亮色配色</param>
+    /// <returns>完整 HTML 文档字符串</returns>
+    public static string RenderToHtmlDocument(string markdown, bool dark)
+    {
+        var fragment = RenderToHtml(markdown);
+        string bg = dark ? "#1E1E1E" : "#FFFFFF";
+        string fg = dark ? "#D4D4D4" : "#1F2328";
+        string codeBg = dark ? "#2D2D2D" : "#F6F8FA";
+        string border = dark ? "#3C3C3C" : "#D0D7DE";
+        string accent = dark ? "#4FC3F7" : "#0969DA";
+
+        return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"/>" +
+               "<meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\"/>" +
+               "<style>" +
+               $"body{{font-family:'Microsoft YaHei UI','Segoe UI',sans-serif;font-size:13px;line-height:1.7;color:{fg};background:{bg};margin:0;padding:10px 14px;}}" +
+               $"h1,h2,h3,h4{{margin:14px 0 8px;line-height:1.3;color:{fg};}} h1{{font-size:1.6em;border-bottom:1px solid {border};padding-bottom:4px;}} h2{{font-size:1.35em;border-bottom:1px solid {border};padding-bottom:3px;}} h3{{font-size:1.15em;}}" +
+               $"a{{color:{accent};}}" +
+               $"code{{font-family:Consolas,'Courier New',monospace;background:{codeBg};padding:1px 4px;border-radius:3px;font-size:0.92em;}}" +
+               $"pre{{background:{codeBg};border:1px solid {border};border-radius:4px;padding:8px 10px;overflow-x:auto;}} pre code{{background:transparent;padding:0;}}" +
+               $"blockquote{{margin:8px 0;padding:2px 12px;border-left:4px solid {border};color:{(dark ? "#9E9E9E" : "#57606A")};}}" +
+               $"table{{border-collapse:collapse;margin:8px 0;}} th,td{{border:1px solid {border};padding:4px 10px;}} th{{background:{codeBg};}}" +
+               $"ul,ol{{padding-left:22px;}} hr{{border:0;border-top:1px solid {border};}}" +
+               $"img{{max-width:100%;}}" +
+               "</style></head><body>" + fragment + "</body></html>";
+    }
+
+    /// <summary>
     /// 将 Markdown 转换为纯文本预览（用于 TextBlock 显示）
     /// ND2 的 Markdown 预览走 mdrenderer 做富文本，这里对齐文档里标注的现状是「纯文本预览」，
     /// 即先渲成 HTML 再把标签剥掉，只保留结构与换行，供不需要滚动条/富文本的窄面板使用。

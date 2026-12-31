@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using NotepadSharp.Controls;
@@ -23,6 +23,8 @@ namespace NotepadSharp.Views;
 /// 1、2 的插入内容分别来自文档首行与剪贴板，因此这两种模式下其余输入框全部置灰。
 /// 用法：宿主以模态方式 ShowDialog()，返回 true 后读下面的公开属性，原样喂给 EditorControl.ColumnEditor。
 /// 点「确定」时还会把整组参数序列化成一行存进设置（ColumnEditorLastUsed），下次打开自动回填。
+/// 窗口形态按 ND2 <c>ColumnEdit</c>（ccnotepad.cpp:9062-9072）：非模态独立窗口（Qt::Window），
+/// 开着时复用、Esc/取消/关闭即销毁（WA_DeleteOnClose），确定时经 <see cref="OkClicked"/> 通知宿主。
 /// 备注：对照文档 §4「编辑与格式化」的列块编辑条目记明 ND2 侧的对话框 .ui 与位掩码（MASK_FORMAT/MASK_ZERO_LEADING）还没逐行取证，
 /// 本窗口的控件分组按列块编辑器的通用语义排布，不在此处标注 ND2 源码行号。
 /// </summary>
@@ -50,6 +52,13 @@ public sealed class ColumnEditorWindow : Window
     private readonly ComboBox _radix = new();
 
     /// <summary>用户确认的模式序号：0 插入文本 / 1 复制首行到各行 / 2 粘贴剪贴板到各行 / 3 插入递增编号</summary>
+    /// <summary>
+    /// 「确定」点击且校验通过后触发（ND2 ColumnEdit::slot_ok，columnedit.cpp:56-65）：
+    /// 宿主在回调里现取当前编辑器并应用参数——非模态窗口没有 ShowDialog 返回值可用，
+    /// 参数经由本窗口的公开属性在回调时读取。
+    /// </summary>
+    public event Action? OkClicked;
+
     public int Mode { get; private set; }
     /// <summary>模式 0 的插入文本；其它模式也会原样带回，由编辑端自行忽略</summary>
     public string Text { get; private set; } = string.Empty;
@@ -74,6 +83,12 @@ public sealed class ColumnEditorWindow : Window
     /// </summary>
     public ColumnEditorWindow()
     {
+        // Esc 关闭（ND2 对所有工具窗统一 registerEscKeyShort，如 ccnotepad.cpp:9071/8428）
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == System.Windows.Input.Key.Escape) { Close(); e.Handled = true; }
+        };
+
         // 窗口形态：高度按内容自适应、禁止缩放、不进任务栏、屏幕居中；背景取主题资源，深浅色都能跟着走
         Title = "列编辑器";
         Width = 440;
@@ -275,10 +290,12 @@ public sealed class ColumnEditorWindow : Window
             ? fmt
             : EditorControl.ColumnNumberFormat.Decimal;
 
-        // 落盘「上次用过的参数」并保存，下次打开这个对话框直接回填；DialogResult = true 同时让 ShowDialog 返回 true
+        // 落盘「上次用过的参数」并保存，下次打开直接回填；随后通知宿主应用并关窗
+        // （ND2 是非模态窗口 + WA_DeleteOnClose：点确定后窗口即销毁，没有 ShowDialog 返回值）
         SettingsService.Current.ColumnEditorLastUsed = ToSettingsString();
         SettingsService.Save();
-        DialogResult = true;
+        OkClicked?.Invoke();
+        Close();
     }
 
     /// <summary>按不变文化解析整数：先 Trim 首尾空白，接受正负号，不接受小数点、千分位与十六进制字面量</summary>

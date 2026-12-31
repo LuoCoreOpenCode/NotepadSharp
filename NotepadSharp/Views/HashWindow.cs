@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows;
@@ -16,13 +16,12 @@ namespace NotepadSharp.Views;
 
 /// <summary>
 /// 哈希计算窗口：取剪贴板/选中/文件，算多种摘要。
-/// .NET 内置的摘要算法有限，这里提供 SHA-1/256/384/512 与 SHA3-256（平台支持时）。
+/// 算法清单对齐 ND2 md5hash.cpp：MD4 / MD5 / SHA-1 / SHA-256 / SHA3-256 / Keccak-256，
+/// 另多提供 SHA-384 / SHA-512（ND2 没有，属本地增强）。MD4 与 Keccak-256 由 Services.HashAlgorithms 自实现。
 /// </summary>
 /// <remarks>
 /// 布局是纯 C# 手搭的（本窗口没有对应的 xaml）：<c>DockPanel</c> 顶贴四行
 /// （来源单选 / 文件路径 / 算法勾选 / 输出选项），底贴按钮条，中间剩余区域给只读结果框。
-/// 与 ND2 的差异见 功能对照.md 工具菜单一节：这里缺 MD4 与 Keccak-256（.NET 无内置实现），
-/// 但多了 ND2 没有的 SHA-384 / SHA-512。
 /// </remarks>
 public sealed class HashWindow : Window
 {
@@ -92,6 +91,12 @@ public sealed class HashWindow : Window
     /// <param name="getDocument">取整篇文档文本的回调，无文档时返回空串</param>
     public HashWindow(Func<string> getSelection, Func<string> getDocument)
     {
+        // Esc 关闭（ND2 对所有工具窗统一 registerEscKeyShort，如 ccnotepad.cpp:9071/8428）
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == System.Windows.Input.Key.Escape) { Close(); e.Handled = true; }
+        };
+
         _getSelection = getSelection;
         _getDocument = getDocument;
 
@@ -146,7 +151,8 @@ public sealed class HashWindow : Window
             Margin = new Thickness(0, 0, 6, 0),
         });
         // 这里的数组顺序 = _algos 下标 = Compute 里 switch 的 case 编号，三处必须一起改
-        foreach (var name in new[] { "MD5", "SHA-1", "SHA-256", "SHA-384", "SHA-512", "SHA3-256" })
+        // MD4 与 Keccak-256（legacy Keccak，非 NIST SHA3）走 Services.HashAlgorithms 自实现，对齐 ND2 md5hash.cpp 的算法清单
+        foreach (var name in new[] { "MD4", "MD5", "SHA-1", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "Keccak-256" })
         {
             var box = new CheckBox
             {
@@ -263,12 +269,14 @@ public sealed class HashWindow : Window
             // HashData 是静态方法组，直接当 Func<byte[], byte[]> 用，内部自己管句柄释放
             switch (i)
             {
-                case 0: chosen.Add(new("MD5", MD5.HashData)); break;
-                case 1: chosen.Add(new("SHA-1", SHA1.HashData)); break;
-                case 2: chosen.Add(new("SHA-256", SHA256.HashData)); break;
-                case 3: chosen.Add(new("SHA-384", SHA384.HashData)); break;
-                case 4: chosen.Add(new("SHA-512", SHA512.HashData)); break;
-                case 5: chosen.Add(new("SHA3-256", SHA3_256.HashData)); break;
+                case 0: chosen.Add(new("MD4", Services.HashAlgorithms.Md4)); break;
+                case 1: chosen.Add(new("MD5", MD5.HashData)); break;
+                case 2: chosen.Add(new("SHA-1", SHA1.HashData)); break;
+                case 3: chosen.Add(new("SHA-256", SHA256.HashData)); break;
+                case 4: chosen.Add(new("SHA-384", SHA384.HashData)); break;
+                case 5: chosen.Add(new("SHA-512", SHA512.HashData)); break;
+                case 6: chosen.Add(new("SHA3-256", SHA3_256.HashData)); break;
+                case 7: chosen.Add(new("Keccak-256", Services.HashAlgorithms.Keccak256)); break;
             }
         }
         if (chosen.Count == 0)

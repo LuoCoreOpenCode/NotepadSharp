@@ -1,4 +1,4 @@
-using System.Windows.Forms;
+﻿using System.Windows.Forms;
 using System.Windows.Forms.Integration;
 using DrawingColor = System.Drawing.Color;
 using NotepadSharp.Services;
@@ -82,6 +82,12 @@ public partial class EditorControl : WindowsFormsHost
         public required string Text { get; init; }
         /// <summary>用的哪一档标记色（1..5），实际 indicator 编号 = <see cref="MarkIndicatorBase"/> - 1 + Slot；F8「同色再按一次取消、异色换色重标」就看它</summary>
         public int Slot { get; set; }
+        /// <summary>
+        /// 这条记录实际填过的区间（ND2 FindRecords.records 的 pos/end 集合）。
+        /// 取消高亮时按记录区间逐个 IndicatorClearRange（ccnotepad.cpp:7240-7243），
+        /// 不再重新扫描——文档改过也不会擦错。为空时回落到按条件重扫（旧数据兼容）。
+        /// </summary>
+        public List<(int Start, int End)> Ranges { get; set; } = new();
     }
 
     /// <summary>
@@ -188,6 +194,11 @@ public partial class EditorControl : WindowsFormsHost
         ApplyTabSettings();
         // 光标宽度 2 像素（SCI_SETCARETWIDTH），1 像素在高分屏上太细，跟着 ND2 的观感
         _scintilla.CaretWidth = 2;
+
+        // 双击/选中松开自动高亮（ND2 mouseReleaseEvent/mouseDoubleClickEvent → delayWork →
+        // highlightViewWithWord，scintillaeditview.cpp:268-276/2602-2614/2639-2691）：
+        // MouseUp 同时覆盖「拖选松开」与「双击选词」两个入口；开关与匹配口径在查找窗「设置」页
+        _scintilla.MouseUp += (_, _) => AutoHighlightSelection();
 
         // ===== 边距设置 =====
         // 0: 行号
@@ -369,7 +380,8 @@ public partial class EditorControl : WindowsFormsHost
         else if (e.Control && e.KeyCode == Keys.F) cmd = "find";
         else if (e.Control && e.KeyCode == Keys.G) cmd = "gotoline";
         else if (e.Control && e.KeyCode == Keys.W) cmd = "closefile";
-        else if (e.Control && e.KeyCode == Keys.T) cmd = "theme";
+        // Ctrl+T：ND2 的「新建」（actionNewFile，ccnotepad.ui:548）；编辑器里吞掉后回传命令给主窗口
+        else if (e.Control && e.KeyCode == Keys.T) cmd = "new";
         // ND2 的三条注释快捷键（shortcutkeymgr.cpp:112-114），焦点在编辑器时由这里转给主窗口
         else if (e.Control && e.Shift && e.KeyCode == Keys.K) cmd = "cbkcom";
         else if (e.Control && e.KeyCode == Keys.Q) cmd = "linecom";
@@ -1631,10 +1643,17 @@ public partial class EditorControl : WindowsFormsHost
         if (condition.IsEmpty) return 0;
         int slot = Math.Clamp(colorSlot, 1, MarkColorCount);
         // 槽位 1..5 → indicator 21..25（MarkIndicatorBase - 1 + slot）
-        int count = FillIndicator(MarkIndicatorBase - 1 + slot, condition);
+        var ranges = FindRanges(condition).Where(r => r.End > r.Start).ToList();
+        _scintilla.IndicatorCurrent = MarkIndicatorBase - 1 + slot;
+        int count = 0;
+        foreach (var (start, end) in ranges)
+        {
+            _scintilla.IndicatorFillRange(start, end - start);
+            count++;
+        }
         // 只有真的画上东西才记一条：0 处匹配记了也是空记录，反而让 F8 误判「已标记过」
         if (count > 0)
-            _markRecords.Add(new MarkRecord { Text = condition.Text, Slot = slot });
+            _markRecords.Add(new MarkRecord { Text = condition.Text, Slot = slot, Ranges = ranges });
         return count;
     }
 
@@ -1688,8 +1707,22 @@ public partial class EditorControl : WindowsFormsHost
         // ToList() 是为了先固定快照：循环里会往 _markRecords 做 Remove，直接迭代原集合会抛异常
         foreach (var record in _markRecords.Where(r => string.Equals(r.Text, text, StringComparison.Ordinal)).ToList())
         {
-            // 用记录里的 Text 重扫（不是传入的 text），保证大小写/内容两边完全一致
-            cleared += ClearIndicatorRanges(record.Slot, record.Text);
+            // ND2 clearHighlightWord（ccnotepad.cpp:7237-7247）：按记录里存下的 pos/end 逐个清区间
+            if (record.Ranges.Count > 0)
+            {
+                _scintilla.IndicatorCurrent = MarkIndicatorBase - 1 + Math.Clamp(record.Slot, 1, MarkColorCount);
+                foreach (var (s, e) in record.Ranges)
+                {
+                    if (e <= s) continue;
+                    _scintilla.IndicatorClearRange(s, e - s);
+                    cleared++;
+                }
+            }
+            else
+            {
+                // 旧记录没存区间：回落到按词面重扫（保持兼容）
+                cleared += ClearIndicatorRanges(record.Slot, record.Text);
+            }
             _markRecords.Remove(record);
         }
         return cleared;
@@ -1712,8 +1745,19 @@ public partial class EditorControl : WindowsFormsHost
         var record = _markRecords.LastOrDefault(r => string.Equals(r.Text, word, StringComparison.Ordinal));
         if (record != null)
         {
-            // 只清这一条记录占的区间，别的词的标记要留着
-            ClearIndicatorRanges(record.Slot, record.Text);
+            // ND2 slot_wordHighlight（ccnotepad.cpp:7333-7349）：按记录存下的区间逐个清，删掉这条记录
+            if (record.Ranges.Count > 0)
+            {
+                _scintilla.IndicatorCurrent = MarkIndicatorBase - 1 + Math.Clamp(record.Slot, 1, MarkColorCount);
+                foreach (var (s, e) in record.Ranges)
+                {
+                    if (e > s) _scintilla.IndicatorClearRange(s, e - s);
+                }
+            }
+            else
+            {
+                ClearIndicatorRanges(record.Slot, record.Text);
+            }
             _markRecords.Remove(record);
             // 同色 → 取消即可；异色 → 继续往下走，把它换成新色（ND2 的「换色」行为）
             if (record.Slot == colorSlot) return 0;

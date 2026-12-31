@@ -11,7 +11,7 @@ namespace NotepadSharp.Services;
 /// </summary>
 /// <remarks>
 /// 职责分三块：
-/// 1）<see cref="ThemeMode"/> + <see cref="CurrentTheme"/> 记住当前是亮色还是暗色（全局单例状态，
+/// 1）<see cref="ThemeStyle"/> + <see cref="CurrentStyle"/> 记住当前主题样式（全局单例状态，
 ///    由主窗口在启动/切主题/保存设置时驱动，见 MainWindow 的 SetTheme / ApplyThemeToUI）；
 /// 2）一组 <c>Wpf*</c> 颜色属性，把同样的色值以 WPF Color 形式暴露给代码侧动态构造画刷的场景
 ///    （界面静态部分的颜色走 Resources/ThemeLight.xaml 与 ThemeDark.xaml 资源字典，两边取值一致）；
@@ -20,54 +20,98 @@ namespace NotepadSharp.Services;
 /// 亮色基准取自参考实现（ND2）的默认配色（QScintilla / stylers.xml Default 一路的观感），
 /// 暗色基准是 Monokai 风格的自定义表；两处都是「一套表 + IsDark 三元」而不是两份字典，
 /// 所以新增语言样式时只要挂上语义色属性，两个主题自动都有对应颜色。
-/// 所有颜色属性都是表达式体（get-only），每次读都按 <see cref="CurrentTheme"/> 现算，
+/// 所有颜色属性都是表达式体（get-only），每次读都按 <see cref="CurrentStyle"/> 现算，
 /// 因此调用顺序很重要：<c>SetTheme/ToggleTheme</c> 必须先于 <c>ApplyToScintilla</c>，否则刷出旧主题。
 /// </remarks>
 public static class ThemeService
 {
     /// <summary>
-    /// 界面主题档位：只有亮/暗两档（对应参考实现的「默认样式 / 深色样式」两条主线，
-    /// 其余 ND2 的 18 套 stylers 皮肤本工具未复刻，见 功能对照.md 的「主题/皮肤」条目）。
+    /// 界面主题样式：9 档，与 ND2「Theme Style」菜单一一对应
+    /// （ccnotepad.ui 的 actionDefaultStyle / actionLightBlueStyle / actionThinBlue / actionRiceYellow /
+    /// actionYellow / actionSilver / actionLavenderBlush / actionMistyRose / actionDark；
+    /// 色值来自 styleset.cpp:224-290 各 setXxxStyle）。
+    /// 前 8 档都是浅色系，只换窗体/面板/边距的底色；第 9 档暗色用 Monokai 倾向的高亮色。
     /// </summary>
-    public enum ThemeMode
+    public enum ThemeStyle
     {
-        /// <summary>亮色主题：白底深字，编辑器区沿用 QScintilla 默认高亮色（关键字蓝、注释绿、字符串紫）</summary>
-        Light,
-        /// <summary>暗色主题：深灰底浅字，编辑器区用 Monokai 倾向的高亮色（关键字亮青、字符串黄）</summary>
+        /// <summary>默认：白底深字（ND2 setDefaultStyle，qss mystyle）</summary>
+        Default,
+        /// <summary>浅蓝：#EAF7FF（ND2 setLightStyle）</summary>
+        LightBlue,
+        /// <summary>薄蓝：#D7E3F4（ND2 setThinBlueStyle）</summary>
+        ThinBlue,
+        /// <summary>纸黄：#F9F0E1（ND2 setThinYellowStyle）</summary>
+        Yellow,
+        /// <summary>宣纸黄：#F6F3EA（ND2 setRiceYellowStyle）</summary>
+        RiceYellow,
+        /// <summary>银色：#E9E8E4（ND2 setSilverStyle）</summary>
+        Silver,
+        /// <summary>淡紫红：#FFF0F5（ND2 setLavenderBlushStyle）</summary>
+        LavenderBlush,
+        /// <summary>粉红：#FFE4E1（ND2 setMistyRoseStyle）</summary>
+        MistyRose,
+        /// <summary>暗色：深灰底浅字，编辑器区用 Monokai 倾向的高亮色（ND2 setBlackStyle）</summary>
         Dark,
     }
 
     /// <summary>
-    /// 当前主题档位。进程级唯一状态：主窗口读它决定加载哪份主题资源字典，
-    /// 编辑器读它决定 Scintilla 样式色，设置面板读它决定单选框勾选。
+    /// 当前主题样式。进程级唯一状态：主窗口读它决定加载哪份主题资源字典，
+    /// 编辑器读它决定 Scintilla 样式色，设置菜单读它决定单选勾选。
     /// </summary>
     /// <remarks>私有 setter：只能通过 <see cref="SetTheme"/> 或 <see cref="ToggleTheme"/> 改写，
     /// 保证不会有第三处代码绕开「改状态 → 重刷 UI」的顺序。</remarks>
-    public static ThemeMode CurrentTheme { get; private set; } = ThemeMode.Light;
+    public static ThemeStyle CurrentStyle { get; private set; } = ThemeStyle.Default;
 
     /// <summary>
-    /// 显式设定主题档位（只改状态，不刷新界面）。
+    /// 显式设定主题样式（只改状态，不刷新界面）。
     /// </summary>
-    /// <param name="theme">目标档位：亮色或暗色</param>
+    /// <param name="style">目标样式：8 档浅色之一或暗色</param>
     /// <remarks>调用方负责随后刷 UI（主窗口的 <c>ApplyThemeToUI</c> + 每个编辑器的 <c>ApplyTheme</c>）；
     /// 本方法刻意不做任何副作用，方便批量恢复设置时只刷一次。</remarks>
-    public static void SetTheme(ThemeMode theme)
+    public static void SetTheme(ThemeStyle style)
     {
-        CurrentTheme = theme;
+        CurrentStyle = style;
     }
 
     /// <summary>
-    /// 亮暗互换（Ctrl+T 走这里）：只翻转状态，刷新交给调用方。
+    /// 暗色 ↔ 默认浅色互换（工具栏「切换主题」按钮走这里）：只翻转状态，刷新交给调用方。
     /// </summary>
     public static void ToggleTheme()
     {
-        CurrentTheme = CurrentTheme == ThemeMode.Light ? ThemeMode.Dark : ThemeMode.Light;
+        CurrentStyle = CurrentStyle == ThemeStyle.Dark ? ThemeStyle.Default : ThemeStyle.Dark;
     }
 
     /// <summary>
-    /// 当前是否暗色。本类所有颜色属性都靠它做三元分支，等于「一张表、两套色」的开关。
+    /// 当前是否暗色。本类所有颜色属性都靠它做分支，等于「一张表、九套色」的开关。
     /// </summary>
-    private static bool IsDark => CurrentTheme == ThemeMode.Dark;
+    public static bool IsDark => CurrentStyle == ThemeStyle.Dark;
+
+    // ==================== 每档样式的色表 ====================
+    // 窗体/面板/边距底色全部取自 ND2 styleset.cpp:224-290：
+    //   background = setXxxStyle 的 foldbgColor（窗口主底色，浅色档编辑器纸面仍保持白色，同 ND2）；
+    //   panel      = marginsBackgroundColor（行号边距底色，此处同用给面板/工具条）；
+    //   border     = 在主底色上手动压深一档的描边色（ND2 的 qss 里对应边框观感）；
+    //   bookmark   = bookmarkBkColor（书签边距底色）。
+    private static (WpfColor Bg, WpfColor Panel, WpfColor Border, WpfColor Margin, WpfColor Bookmark) Palette =>
+        CurrentStyle switch
+        {
+            ThemeStyle.LightBlue     => (C(0xEA, 0xF7, 0xFF), C(0xE8, 0xF5, 0xFD), C(0xB8, 0xD8, 0xEC), C(0xE8, 0xF5, 0xFD), C(0xE0, 0xF3, 0xFC)),
+            ThemeStyle.ThinBlue      => (C(0xD7, 0xE3, 0xF4), C(0xD5, 0xE1, 0xF1), C(0xA9, 0xBE, 0xDD), C(0xD5, 0xE1, 0xF1), C(0xE3, 0xE0, 0xF0)),
+            ThemeStyle.Yellow        => (C(0xF9, 0xF0, 0xE1), C(0xF7, 0xF0, 0xE0), C(0xDB, 0xC8, 0xA6), C(0xF7, 0xF0, 0xE0), C(0xF4, 0xF0, 0xE0)),
+            ThemeStyle.RiceYellow    => (C(0xF6, 0xF3, 0xEA), C(0xF4, 0xF1, 0xE9), C(0xD6, 0xD1, 0xBF), C(0xF4, 0xF1, 0xE9), C(0xF0, 0xF0, 0xE8)),
+            ThemeStyle.Silver        => (C(0xE9, 0xE8, 0xE4), C(0xE7, 0xE6, 0xE2), C(0xC1, 0xC0, 0xBA), C(0xE7, 0xE6, 0xE2), C(0xE4, 0xE4, 0xE4)),
+            ThemeStyle.LavenderBlush => (C(0xFF, 0xF0, 0xF5), C(0xFD, 0xF0, 0xF3), C(0xEF, 0xC1, 0xCF), C(0xFD, 0xF0, 0xF3), C(0xFC, 0xF0, 0xF0)),
+            ThemeStyle.MistyRose     => (C(0xFF, 0xE4, 0xE1), C(0xFD, 0xE2, 0xE0), C(0xEB, 0xC0, 0xBB), C(0xFD, 0xE2, 0xE0), C(0xFC, 0xE0, 0xE0)),
+            ThemeStyle.Dark          => (C(0x1E, 0x1E, 0x1E), C(0x25, 0x25, 0x26), C(0x3C, 0x3C, 0x3C), C(0x39, 0x3A, 0x3C), C(0x35, 0x36, 0x38)),
+            _                        => (C(0xFF, 0xFF, 0xFF), C(0xF5, 0xF5, 0xF5), C(0xE0, 0xE0, 0xE0), C(0xF0, 0xF0, 0xF0), C(0xEC, 0xEC, 0xEC)),
+        };
+
+    /// <summary>行号/书签边距底色（WPF 侧，供停靠面板等对齐观感）</summary>
+    public static WpfColor WpfMarginBackground => Palette.Margin;
+    /// <summary>书签边距底色（GDI+ 侧，供 Scintilla 边距着色）</summary>
+    public static DrawingColor MarginBack => D(Palette.Margin.R, Palette.Margin.G, Palette.Margin.B);
+    /// <summary>书签边距底色（GDI+ 侧，ND2 bookmarkBkColor）</summary>
+    public static DrawingColor BookmarkBack => D(Palette.Bookmark.R, Palette.Bookmark.G, Palette.Bookmark.B);
 
     // ==================== WPF Media.Color (XAML) ====================
     // 下面这组属性是「代码侧出口」：需要在 C# 里临时造画刷（例如自绘控件、动态提示条、
@@ -81,17 +125,13 @@ public static class ThemeService
     /// 窗口/内容区主背景色：暗色 0x1E1E1E、亮色纯白。
     /// 对应 XAML 的 BackgroundBrush，用于窗口底色、编辑器文本区背景这类最大面积的底色。
     /// </summary>
-    public static WpfColor WpfBackground => IsDark
-        ? WpfColor.FromRgb(0x1E, 0x1E, 0x1E)
-        : WpfColor.FromRgb(0xFF, 0xFF, 0xFF);
+    public static WpfColor WpfBackground => Palette.Bg;
 
     /// <summary>
     /// 面板/工具条背景色：暗色 0x252526、亮色 0xF5F5F5（比主背景略深/略灰，做出层次）。
     /// 对应 XAML 的 PanelBackground，用于菜单条、状态栏、停靠面板、侧边列表等非编辑区。
     /// </summary>
-    public static WpfColor WpfPanelBackground => IsDark
-        ? WpfColor.FromRgb(0x25, 0x25, 0x26)
-        : WpfColor.FromRgb(0xF5, 0xF5, 0xF5);
+    public static WpfColor WpfPanelBackground => Palette.Panel;
 
     /// <summary>
     /// 主文字颜色：暗色 0xD4D4D4（VS 系浅灰）、亮色近黑 0x1E1E1E。
@@ -113,9 +153,7 @@ public static class ThemeService
     /// 分隔线/控件描边颜色：暗色 0x3C3C3C、亮色浅灰 0xE0E0E0。
     /// 对应 XAML 的 BorderBrush，用于面板边框、分组分隔线、输入框边线。
     /// </summary>
-    public static WpfColor WpfBorder => IsDark
-        ? WpfColor.FromRgb(0x3C, 0x3C, 0x3C)
-        : WpfColor.FromRgb(0xE0, 0xE0, 0xE0);
+    public static WpfColor WpfBorder => Palette.Border;
 
     /// <summary>
     /// 强调色（品牌蓝 0x0078D4）：刻意不分主题，亮暗两档同色，保证「选中/当前项/链接」的
@@ -144,6 +182,9 @@ public static class ThemeService
     /// <param name="b">蓝通道 0-255</param>
     /// <returns>Argb(255, r, g, b)；样式表里 alpha 不参与合成，写成 255 只是求稳</returns>
     private static DrawingColor D(byte r, byte g, byte b) => DrawingColor.FromArgb(255, r, g, b);
+
+    /// <summary>WPF 颜色小助手（与 <see cref="D"/> 对应，色表用）</summary>
+    private static WpfColor C(byte r, byte g, byte b) => WpfColor.FromRgb(r, g, b);
 
     // ===== 调色板 =====
     // 亮色对齐 QScintilla 默认色，暗色对齐 Monokai 主题
@@ -288,17 +329,22 @@ public static class ThemeService
         sci.StyleClearAll();
 
         // ===== 第 1 步：行号边距 =====
+        // 折叠/书签边距的底色也随主题（ND2 的 foldbgColor / bookmarkBkColor，styleset.cpp:12-15）
         // 0 号边距（行号）单独配色：底色比文本区略深一档，数字用中灰，
         // 让「边距」和「正文」在两种主题下都有明显分界又不刺眼
         var lineNumber = sci.Styles[ScintillaNET.Style.LineNumber];
-        lineNumber.BackColor = IsDark ? D(0x25, 0x25, 0x26) : D(0xF0, 0xF0, 0xF0);
+        // 边距底色 = ND2 marginsBackgroundColor（styleset.cpp 各 setXxxStyle 第三参）
+        lineNumber.BackColor = MarginBack;
         lineNumber.ForeColor = IsDark ? D(0x85, 0x85, 0x85) : D(0x88, 0x88, 0x88);
+        sci.Margins[1].BackColor = MarginBack;    // 折叠边距
+        sci.Margins[2].BackColor = BookmarkBack;  // 书签边距
 
         // ===== 第 2 步：当前行高亮 =====
         // CARETLINEVISIBLE + 底色：光标所在行整行铺一层极淡的色，取代参考实现的「行框」观感；
         // 暗色只比背景亮一点点（2A2D2E），亮色用极淡蓝（E8F2FF），避免与选区色混淆
         sci.CaretLineVisible = true;
-        sci.CaretLineBackColor = IsDark ? D(0x2A, 0x2D, 0x2E) : D(0xE8, 0xF2, 0xFF);
+        sci.CaretLineBackColor = IsDark ? D(0x2A, 0x2D, 0x2E)
+            : CurrentStyle == ThemeStyle.Default ? D(0xE8, 0xF2, 0xFF) : D(0xFF, 0xFF, 0xFF);
 
         // ===== 第 3 步：选区 =====
         // SetSelectionBackColor(使用自定义色, 颜色)；亮/暗两值与 WpfSelection 严格对应。

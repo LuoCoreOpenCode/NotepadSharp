@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -55,6 +55,10 @@ public sealed class CompareWindow : Window
     private List<int> _hunks = new();
     /// <summary>当前停留的差异段序号（0 基）；-1 表示还没跳过任何一段，下一次 +1 即跳到第一段</summary>
     private int _hunkCursor = -1;
+    /// <summary>对比窗内查找窗口（ND2 FindCmpWin 单例；首次呼出创建）</summary>
+    private FindCmpWindow? _findCmpWin;
+    /// <summary>对比窗内查找当前查哪一侧（ND2 sgin_searchDirectionChange：true=左 false=右）</summary>
+    private bool _searchLeft = true;
 
     /// <summary>
     /// 让用户在编辑器标签页里打开某个文件：由主窗口注入（见 MainWindow.EnsureCompareWindow），
@@ -162,6 +166,8 @@ public sealed class CompareWindow : Window
         // OpenFileRequested 用 ?. 调用：宿主没注入回调时静默不响应，不抛空引用
         panel.Children.Add(Text("在编辑器打开左", () => { if (_pathA.Length > 0) OpenFileRequested?.Invoke(_pathA); }));
         panel.Children.Add(Text("在编辑器打开右", () => { if (_pathB.Length > 0) OpenFileRequested?.Invoke(_pathB); }));
+        // 对比窗内查找（ND2 FindCmpWin：只查左侧或右侧，支持反向/全词/大小写/循环/正则）
+        panel.Children.Add(Text("查找…", ShowFindCmp));
 
         // ===== 比较规则开关：和按钮拉开一点间距，垂直居中对齐，文字用主题前景色 =====
         _ignoreCase.Margin = new Thickness(12, 0, 8, 0);
@@ -173,6 +179,23 @@ public sealed class CompareWindow : Window
             panel.Children.Add(box);
         }
         return panel;
+    }
+
+    /// <summary>
+    /// 呼出对比窗内查找（ND2 FindCmpWin）：首次创建并接上方向切换通知，之后再次调用只激活。
+    /// 打开时把当前选中词预填进查找框（ND2 由调用方 setFindText 完成）。
+    /// </summary>
+    private void ShowFindCmp()
+    {
+        if (_findCmpWin == null)
+        {
+            _findCmpWin = new FindCmpWindow(_left, _right, _searchLeft) { Owner = this };
+            _findCmpWin.SearchDirectionChanged += left => _searchLeft = left;
+        }
+        _findCmpWin.SetWorkEdit();
+        _findCmpWin.Show();
+        _findCmpWin.Activate();
+        _findCmpWin.SetCurrentTab();
     }
 
     /// <summary>

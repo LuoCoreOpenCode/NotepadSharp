@@ -81,6 +81,17 @@ public class Document
     /// 内容是转储文本而非原文，故保存、编码转换与多数编辑命令都据此拒绝或跳过。</summary>
     public bool IsHexView { get; set; }
 
+    /// <summary>十六进制视图当前页的首字节偏移（分页 IO 的游标）；文本/新建文档保持 0。
+    /// 翻页与地址跳转都会改写它，用来判定「上一页/下一页」是否还有内容。</summary>
+    public long HexOffset { get; set; }
+
+    /// <summary>十六进制视图对应文件的字节总长度（分页计算页数与是否到底全靠它）</summary>
+    public long HexFileSize { get; set; }
+
+    /// <summary>tailf 跟随模式：周期轮询该文件的大小/修改时间，有新增就重新载入并滚到末尾。
+    /// 打开弹窗的「Tailf」选项或菜单「工具→Tailf 跟随」切换；关闭标签即失效。</summary>
+    public bool IsTailFollowing { get; set; }
+
     /// <summary>供界面展示的编码名称（如「UTF-8」「ANSI」「CP936」，带 BOM 时追加后缀）。
     /// 只读计算属性：每次读取都转发编码服务的取名逻辑，
     /// 因此 <see cref="CodePage"/> 或 <see cref="HasBom"/> 改变后无需额外同步即可得到新名字。</summary>

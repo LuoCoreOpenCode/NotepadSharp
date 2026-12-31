@@ -579,17 +579,18 @@ Check "外部修改前内容是 before" "before" (Get-SciText $hSciExt)
 Set-Content -Path $ext -Value "after" -NoNewline
 $hDlgExt = Wait-Window $padExt.Proc.Id "外部变更"
 Check "外部修改后弹一次询问" "True" ($hDlgExt -ne [IntPtr]::Zero)
-Click-MessageBox $hDlgExt 7
+# P4 起外部变更提示由原生 MessageBox 换成三按钮的自绘窗（重新载入 / Tailf / 忽略），改走 UIA 点按钮
+Click-Button (Get-Root $hDlgExt) "忽略"
 Start-Sleep -Milliseconds 1500
-Check "选否后不叠第二个框" "True" ([W]::FindTopWindow($padExt.Proc.Id, "外部变更") -eq [IntPtr]::Zero)
-Check "选否保留当前内容" "before" (Get-SciText $hSciExt)
+Check "选忽略后不叠第二个框" "True" ([W]::FindTopWindow($padExt.Proc.Id, "外部变更") -eq [IntPtr]::Zero)
+Check "选忽略保留当前内容" "before" (Get-SciText $hSciExt)
 
 Set-Content -Path $ext -Value "after2" -NoNewline
 $hDlgExt2 = Wait-Window $padExt.Proc.Id "外部变更"
 Check "再次外部修改还会问" "True" ($hDlgExt2 -ne [IntPtr]::Zero)
-Click-MessageBox $hDlgExt2 6
+Click-Button (Get-Root $hDlgExt2) "重新载入"
 Start-Sleep -Milliseconds 1200
-Check "选是重新载入磁盘内容" "after2" (Get-SciText $hSciExt)
+Check "选重新载入后载入磁盘内容" "after2" (Get-SciText $hSciExt)
 try { $padExt.Proc.Kill() } catch { }
 
 # 已知二进制后缀直接进 hex，不询问（ND2 ccnotepad.cpp:5417 / doctypelistview.cpp:21）

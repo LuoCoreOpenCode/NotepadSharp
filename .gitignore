@@ -1,4 +1,4 @@
-# 构建产物
+﻿# 构建产物
 bin/
 obj/
 artifacts/
@@ -11,3 +11,5 @@ artifacts/
 
 # 本地演示/测试数据
 _demo/
+# WorkBuddy 工作区数据（本地日志/记忆，不入库）
+.workbuddy/
